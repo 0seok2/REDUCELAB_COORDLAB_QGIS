@@ -64,3 +64,16 @@ def call(path, body=None, feedback=None):
                 or (br.errorMessage() or f'HTTP {status}')
         raise ApiError(msg)
     return data
+
+
+def quota():
+    """(한 줄 안내, 남은 건수 · 모르면 None) — 실행 전 · 후 로그와 설정 창에 씀"""
+    try:
+        r = call('/api/license')
+    except ApiError as e:
+        return f'사용량을 확인하지 못했습니다: {e}', None
+    used, lim = int(r.get('used') or 0), int(r.get('limit') or 0)
+    left = max(0, lim - used)
+    if r.get('key') and r.get('plan') not in (None, 'free'):
+        return f"{r.get('name') or ''} · {str(r.get('plan')).upper()} · 오늘 {used:,} / {lim:,}건 · 남은 {left:,}건", left
+    return f"{'무료 회원 키' if r.get('key') else '키 없음'} · 체험 {used:,} / {lim:,}건 · 남은 {left:,}건 (이 PC · 이 인터넷 주소 기준 한 번)", left

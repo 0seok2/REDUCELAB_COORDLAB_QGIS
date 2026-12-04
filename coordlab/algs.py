@@ -1,18 +1,21 @@
 """프로세싱 툴박스 「좌표랩」: 주소 → 좌표 · 좌표 → 주소"""
 import os
 
+import math
+
 from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsFeatureSink,
-                       QgsField, QgsFields, QgsGeometry, QgsMarkerSymbol, QgsPointXY, QgsProcessing, QgsProcessingAlgorithm,
+                       QgsField, QgsFields, QgsFillSymbol, QgsGeometry, QgsMarkerSymbol, QgsPointXY, QgsProcessing, QgsProcessingAlgorithm,
                        QgsProcessingException, QgsProcessingLayerPostProcessorInterface, QgsProcessingParameterBoolean,
                        QgsProcessingParameterCrs, QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink,
                        QgsProcessingParameterFeatureSource, QgsProcessingParameterField, QgsProcessingParameterNumber,
-                       QgsProcessingProvider, QgsProcessingUtils, QgsProject, QgsRendererCategory, QgsWkbTypes)
+                       QgsProcessingParameterPoint, QgsProcessingProvider, QgsRendererCategory, QgsWkbTypes)
 from qgis.PyQt.QtCore import QVariant
 from qgis.PyQt.QtGui import QIcon
 
 from . import api
 
 WGS84 = QgsCoordinateReferenceSystem('EPSG:4326')
+UTMK = QgsCoordinateReferenceSystem('EPSG:5179')   # 건물 · 필지 모양은 서버에서 이 좌표계로 옴
 GEO = [('level', '매칭결과'), ('note', '변환사유'), ('road_addr', '도로명주소'), ('jibun_addr', '지번주소'), ('bld_nm', '건물명'), ('zip', '우편번호'),
        ('sido', '시도'), ('sigungu', '시군구'), ('hjd_nm', '행정동'), ('bjd_cd', '법정동코드'), ('mgt_no', '건물관리번호')]
 REV = [('road_addr', '도로명주소_좌표'), ('jibun_addr', '지번주소_좌표'), ('bld_nm', '건물명_좌표'), ('zip', '우편번호_좌표'), ('level', '찾은방식'), ('distance_m', '거리m')]
@@ -23,6 +26,8 @@ class Style(QgsProcessingLayerPostProcessorInterface):
     """결과 레이어를 매칭결과별 색으로"""
     keep = []
 
+    PAL = ['#2f6bff', '#16a34a', '#d97706', '#7c3aed', '#0891b2', '#dc2626', '#65a30d', '#db2777', '#a16207', '#475569', '#0d9488', '#9333ea']
+
     def __init__(self, field):
         super().__init__()
         self.field = field
@@ -30,6 +35,17 @@ class Style(QgsProcessingLayerPostProcessorInterface):
     def postProcessLayer(self, layer, context, feedback):
         cats = []
         seen = set(layer.uniqueValues(layer.fields().indexOf(self.field)))
+        if layer.geometryType() == QgsWkbTypes.PolygonGeometry:   # 건물 용도 · 지목: 많은 순서대로 색
+            idx = layer.fields().indexOf(self.field)
+            cnt = {}
+            for f in layer.getFeatures():
+                cnt[f[idx]] = cnt.get(f[idx], 0) + 1
+            for i, v in enumerate(sorted(cnt, key=lambda v: -cnt[v])):
+                c = self.PAL[i] if i < len(self.PAL) else '#94a3b8'
+                cats.append(QgsRendererCategory(v, QgsFillSymbol.createSimple({'color': ','.join(str(int(c[j:j + 2], 16)) for j in (1, 3, 5)) + ',150', 'outline_color': c, 'outline_width': '0.3'}), f'{v} ({cnt[v]:,})'))
+            layer.setRenderer(QgsCategorizedSymbolRenderer(self.field, cats))
+            layer.triggerRepaint()
+            return
         for name, color in api.LEVELS + [(v, '#e11d48') for v in sorted(map(str, seen)) if v not in dict(api.LEVELS)]:
             if name in seen:
                 sym = QgsMarkerSymbol.createSimple({'name': 'circle', 'color': color, 'outline_color': '#ffffff', 'size': '2.4'})
@@ -44,6 +60,21 @@ class Style(QgsProcessingLayerPostProcessorInterface):
             s = cls(field)
             cls.keep.append(s)   # 파이썬 객체가 사라지지 않게
             context.layerToLoadOnCompletionDetails(dest).setPostProcessor(s)
+
+
+def number(v):
+    try:
+        return float(v) if v not in (None, '') else None
+    except (TypeError, ValueError):
+        return None
+
+
+def quota_note(feedback, rows):
+    """실행 전: 사용량 · 남은 건수. 남은 건수보다 행이 많으면 미리 알림"""
+    text, left = api.quota()
+    feedback.pushInfo('사용량: ' + text)
+    if left is not None and rows > left:
+        feedback.reportError(f'남은 {left:,}건보다 행({rows:,})이 많아 중간에 멈출 수 있습니다. 찾은 건만 세므로 실제로는 조금 더 될 수 있습니다.', False)
 
 
 class Base(QgsProcessingAlgorithm):
@@ -96,17 +127,18 @@ class Geocode(Base):
         fields = QgsFields(src.fields())
         names = set(fields.names())
         out_names = []
-        for _, label in GEO:   # 같은 이름 열이 있으면 _1 을 붙임
+        for _, label in GEO + [('', 'X'), ('', 'Y')]:   # 같은 이름 열이 있으면 _1 을 붙임 · X · Y 는 출력 좌표계 값
             n, i = label, 1
             while n in names:
                 n, i = f'{label}_{i}', i + 1
             names.add(n)
             out_names.append(n)
-            fields.append(QgsField(n, QVariant.String))
+            fields.append(QgsField(n, QVariant.Double if label in ('X', 'Y') else QVariant.String))
         sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, QgsWkbTypes.Point, crs)
         tr = QgsCoordinateTransform(WGS84, crs, context.transformContext())
         feats = list(src.getFeatures())
         total, found = len(feats) or 1, 0
+        quota_note(feedback, len(feats))
         for a, part in self.batches(feats):
             if feedback.isCanceled():
                 break
@@ -124,14 +156,17 @@ class Geocode(Base):
                 if lon is None and not keep:
                     continue
                 o = QgsFeature(fields)
-                o.setAttributes(f.attributes() + [None if not text else str(g.get(k) if g.get(k) is not None else '') for k, _ in GEO])
-                if lon is not None:
+                pt = tr.transform(QgsPointXY(lon, lat)) if lon is not None else None
+                o.setAttributes(f.attributes() + [None if not text else str(g.get(k) if g.get(k) is not None else '') for k, _ in GEO]
+                                + ([round(pt.x(), 7 if crs.isGeographic() else 2), round(pt.y(), 7 if crs.isGeographic() else 2)] if pt else [None, None]))
+                if pt:
                     found += 1
-                    o.setGeometry(QgsGeometry.fromPointXY(tr.transform(QgsPointXY(lon, lat))))
+                    o.setGeometry(QgsGeometry.fromPointXY(pt))
                 sink.addFeature(o, QgsFeatureSink.FastInsert)
             d = min(a + api.BATCH, len(feats))
             feedback.setProgress(d / total * 100)
             feedback.pushInfo(f'{d:,} / {len(feats):,}행 · 찾음 {found / d * 100:.1f}%')
+        feedback.pushInfo('사용량: ' + api.quota()[0])
         Style.attach(context, dest, out_names[0])
         return {'OUTPUT': dest, 'FOUND': found}
 
@@ -166,6 +201,7 @@ class Reverse(Base):
         tr = QgsCoordinateTransform(src.sourceCrs(), WGS84, context.transformContext())
         feats = list(src.getFeatures())
         total = len(feats) or 1
+        quota_note(feedback, len(feats))
         for a, part in self.batches(feats):
             if feedback.isCanceled():
                 break
@@ -188,8 +224,60 @@ class Reverse(Base):
                 o.setAttributes(f.attributes() + [g.get(k) if k == 'distance_m' else str(g.get(k) or '') for k, _ in REV])
                 sink.addFeature(o, QgsFeatureSink.FastInsert)
             feedback.setProgress(min(a + api.BATCH, len(feats)) / total * 100)
+        feedback.pushInfo('사용량: ' + api.quota()[0])
         Style.attach(context, dest, out_names[4])
         return {'OUTPUT': dest}
+
+
+class Area(Base):
+    KINDS = [('건축물', '/api/buildings', 'buildings'), ('지적도 (필지 · 지목)', '/api/parcels', 'parcels')]
+    BLD = [('nm', '건물명', 0), ('dong', '동', 0), ('use', '용도', 0), ('etc', '기타용도', 0), ('struct', '구조', 0), ('road', '도로명주소', 0), ('jibun', '지번주소', 0),
+           ('zip', '우편번호', 0), ('site', '대지면적', 1), ('area', '건축면적', 1), ('bcr', '건폐율', 1), ('gfa', '연면적', 1), ('far', '용적률', 1),
+           ('h', '높이', 1), ('gro', '지상층', 1), ('und', '지하층', 1), ('hh', '세대수', 1), ('park', '주차', 1), ('appr', '사용승인일', 0), ('sn', '건물관리번호', 0)]
+    PCL = [('jibun', '지번', 0), ('use', '지목', 0), ('site', '면적', 1), ('pnu', 'PNU', 0)]
+
+    def name(self):
+        return 'area'
+
+    def displayName(self):
+        return '반경 건물 · 필지'
+
+    def shortHelpString(self):
+        return ('지도에서 점을 찍고 반경(m)을 넣으면, 그 원 안에 걸치는 건물(건축물대장 값 포함) 또는 필지(지목 · 면적)를 폴리곤 레이어로 만듭니다.\n\n'
+                '반경은 최대 3,000m. 실행 1번이 분석 1회로 셉니다 (키 없으면 하루 2회 · 무료 회원 하루 10회 · basic 50회 · pro 200회).')
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterPoint('CENTER', '중심 (오른쪽 … 버튼 → 지도에서 찍기)'))
+        self.addParameter(QgsProcessingParameterNumber('RADIUS', '반경 (m)', QgsProcessingParameterNumber.Integer, 300, minValue=10, maxValue=3000))
+        self.addParameter(QgsProcessingParameterEnum('KIND', '가져올 것', [k[0] for k in self.KINDS], defaultValue=0))
+        self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPolygon))
+
+    def processAlgorithm(self, params, context, feedback):
+        c = self.parameterAsPoint(params, 'CENTER', context, UTMK)   # 찍은 점을 EPSG:5179(m) 로
+        r = self.parameterAsInt(params, 'RADIUS', context)
+        label, path, key = self.KINDS[self.parameterAsEnum(params, 'KIND', context)]
+        cols = self.BLD if key == 'buildings' else self.PCL
+        area = [[round(c.x() + r * math.cos(a * math.pi / 32), 1), round(c.y() + r * math.sin(a * math.pi / 32), 1)] for a in range(64)]
+        try:
+            res = api.call(path, {'area': area}, feedback)
+        except api.ApiError as e:
+            raise QgsProcessingException(str(e))
+        items = res.get(key) or []
+        fields = QgsFields()
+        for _, n, num in cols:
+            fields.append(QgsField(n, QVariant.Double if num else QVariant.String))
+        sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, QgsWkbTypes.Polygon, UTMK)
+        for it in items:
+            rings = [[QgsPointXY(g[i], g[i + 1]) for i in range(0, len(g) - 1, 2)] for g in it.get('geom') or []]
+            if not rings or len(rings[0]) < 3:
+                continue
+            o = QgsFeature(fields)
+            o.setGeometry(QgsGeometry.fromPolygonXY(rings))
+            o.setAttributes([number(it.get(k)) if num else str(it.get(k) or '') for k, _, num in cols])
+            sink.addFeature(o, QgsFeatureSink.FastInsert)
+        feedback.pushInfo(f'{label} {len(items):,}개' + (' (너무 많아 일부만)' if res.get('truncated') else ''))
+        Style.attach(context, dest, '용도' if key == 'buildings' else '지목')
+        return {'OUTPUT': dest, 'COUNT': len(items)}
 
 
 class Provider(QgsProcessingProvider):
@@ -205,3 +293,4 @@ class Provider(QgsProcessingProvider):
     def loadAlgorithms(self):
         self.addAlgorithm(Geocode())
         self.addAlgorithm(Reverse())
+        self.addAlgorithm(Area())

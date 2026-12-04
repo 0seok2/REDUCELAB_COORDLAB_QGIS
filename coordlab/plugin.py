@@ -121,10 +121,10 @@ class Settings(QDialog):
         used, lim = int(r.get('used') or 0), int(r.get('limit') or 0)
         if r.get('key') and r.get('plan') != 'free':
             self.who.setText(f"{r.get('name') or ''} · <b>{str(r.get('plan') or '').upper()}</b>")
-            self.used.setText(f'오늘 {used:,} / {lim:,}건 (홈페이지 · 엑셀 · QGIS 합계)')
+            self.used.setText(f'오늘 {used:,} / {lim:,}건 · <b>남은 {max(0, lim - used):,}건</b> (홈페이지 · 엑셀 · QGIS 합계)')
         else:
             self.who.setText(('무료 회원 키 · ' if r.get('key') else '키 없음 · ') + '체험 중')
-            self.used.setText(f'체험 {used:,} / {lim:,}건 (한 번)')
+            self.used.setText(f'체험 {used:,} / {lim:,}건 · <b>남은 {max(0, lim - used):,}건</b> (이 PC · 이 인터넷 주소 기준 한 번)')
         self.bar.setMaximum(max(lim, 1))
         self.bar.setValue(min(used, lim))
 
@@ -148,9 +148,11 @@ class CoordLab:
         self.initProcessing()
         self.search = Search(self.iface)
         self.iface.registerLocatorFilter(self.search)
-        self.action = QAction(QIcon(ICON), '설정…', self.iface.mainWindow())
+        self.action = QAction(QIcon(ICON), '설정 · 사용량…', self.iface.mainWindow())
+        self.action.setToolTip('좌표랩: API 키 · 남은 건수')
         self.action.triggered.connect(lambda: Settings(self.iface.mainWindow()).exec_())
         self.iface.addPluginToMenu('좌표랩', self.action)
+        self.iface.addToolBarIcon(self.action)   # 도구 모음 아이콘 한 번에 키 · 남은 건수
         self.help = QAction('도움말', self.iface.mainWindow())
         self.help.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(api.SITE + '/help.html#qgis')))
         self.iface.addPluginToMenu('좌표랩', self.help)
@@ -159,4 +161,5 @@ class CoordLab:
         QgsApplication.processingRegistry().removeProvider(self.provider)
         self.iface.deregisterLocatorFilter(self.search)
         self.iface.removePluginMenu('좌표랩', self.action)
+        self.iface.removeToolBarIcon(self.action)
         self.iface.removePluginMenu('좌표랩', self.help)

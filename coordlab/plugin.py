@@ -1,11 +1,11 @@
 """좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 설정"""
 import os
 
-from qgis.core import QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsLocatorFilter, QgsLocatorResult, QgsPointXY, QgsProject, QgsRectangle
-from qgis.gui import QgsProjectionSelectionWidget
+from qgis.core import Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsLocatorFilter, QgsLocatorResult, QgsPointXY, QgsProject, QgsRectangle
+from qgis.gui import QgsMapToolEmitPoint, QgsProjectionSelectionWidget
 from qgis.PyQt.QtCore import QUrl
 from qgis.PyQt.QtGui import QDesktopServices, QIcon
-from qgis.PyQt.QtWidgets import QAction, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QSpinBox, QVBoxLayout
+from qgis.PyQt.QtWidgets import QAction, QApplication, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QSpinBox, QVBoxLayout
 
 from . import api
 from .algs import Provider
@@ -60,6 +60,33 @@ class Search(QgsLocatorFilter):
         canvas.setExtent(QgsRectangle(p.x() - d, p.y() - d, p.x() + d, p.y() + d))
         canvas.refresh()
         canvas.flashGeometries([QgsGeometry.fromPointXY(p)])
+
+
+class Pick(QgsMapToolEmitPoint):
+    """[지도에서 주소 보기]: 지도를 누르면 그 자리 건물 주소(없으면 필지 · 가까운 건물)를 위쪽 알림 줄에 보여 주고 도로명주소를 복사"""
+
+    def __init__(self, iface, action):
+        super().__init__(iface.mapCanvas())
+        self.iface = iface
+        self.setAction(action)
+        self.canvasClicked.connect(self.hit)
+
+    def hit(self, point, button):
+        canvas = self.iface.mapCanvas()
+        p = QgsCoordinateTransform(canvas.mapSettings().destinationCrs(), QgsCoordinateReferenceSystem('EPSG:4326'), QgsProject.instance()).transform(point)
+        bar = self.iface.messageBar()
+        try:
+            g = api.call('/api/nearby', {'points': [[round(p.x(), 7), round(p.y(), 7)]], 'radius': int(api.setting('radius', 300))})['results'][0] or {}
+        except api.ApiError as e:
+            return bar.pushMessage('좌표랩', str(e), Qgis.Warning, 6)
+        canvas.flashGeometries([QgsGeometry.fromPointXY(point)])
+        if not g or g.get('level') == '실패':
+            return bar.pushMessage('좌표랩', f'{p.y():.6f}, {p.x():.6f} · 정한 거리 안에 건물 · 필지가 없습니다', Qgis.Info, 6)
+        road = g.get('road_addr') or g.get('jibun_addr') or ''
+        QApplication.clipboard().setText(road)
+        extra = ' · '.join(filter(None, [g.get('jibun_addr') if g.get('road_addr') else '', g.get('bld_nm'), g.get('level'),
+                                         f"{g['distance_m']:,.0f}m" if g.get('distance_m') else '']))
+        bar.pushMessage('좌표랩', f'{road}  ({extra}) · 복사됨', Qgis.Success, 10)
 
 
 class Settings(QDialog):
@@ -153,6 +180,13 @@ class CoordLab:
         self.action.triggered.connect(lambda: Settings(self.iface.mainWindow()).exec_())
         self.iface.addPluginToMenu('좌표랩', self.action)
         self.iface.addToolBarIcon(self.action)   # 도구 모음 아이콘 한 번에 키 · 남은 건수
+        self.pick = QAction(QIcon(ICON), '지도에서 주소 보기', self.iface.mainWindow())
+        self.pick.setCheckable(True)
+        self.pick.setToolTip('좌표랩: 지도를 누르면 그 자리 주소 (1건씩 사용량)')
+        self.tool = Pick(self.iface, self.pick)
+        self.pick.triggered.connect(lambda on: self.iface.mapCanvas().setMapTool(self.tool) if on else self.iface.mapCanvas().unsetMapTool(self.tool))
+        self.iface.addPluginToMenu('좌표랩', self.pick)
+        self.iface.addToolBarIcon(self.pick)
         self.help = QAction('도움말', self.iface.mainWindow())
         self.help.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(api.SITE + '/help.html#qgis')))
         self.iface.addPluginToMenu('좌표랩', self.help)
@@ -162,4 +196,7 @@ class CoordLab:
         self.iface.deregisterLocatorFilter(self.search)
         self.iface.removePluginMenu('좌표랩', self.action)
         self.iface.removeToolBarIcon(self.action)
+        self.iface.mapCanvas().unsetMapTool(self.tool)
+        self.iface.removePluginMenu('좌표랩', self.pick)
+        self.iface.removeToolBarIcon(self.pick)
         self.iface.removePluginMenu('좌표랩', self.help)

@@ -180,10 +180,14 @@ class Reverse(Base):
 
     def shortHelpString(self):
         return ('점 레이어의 각 점에 그 자리 건물 주소를 붙입니다. 건물이 없으면 필지 지번, 그것도 없으면 정한 거리 안의 가장 가까운 건물.\n\n'
-                '찾은방식: 건물 · 필지 · 지번 · 인접 · 실패')
+                '점 레이어면 그대로 쓰고, 엑셀 · CSV 표처럼 모양이 없으면 X · Y 필드와 그 좌표계를 고르세요.\n\n'
+                '찾은방식: 건물 · 필지 · 지번 · 인접 · 실패\n\n지도에서 한 곳만 볼 때는 도구 모음의 [지도에서 주소 보기]를 누르고 지도를 클릭하세요.')
 
     def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '점 레이어', [QgsProcessing.TypeVectorPoint]))
+        self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어 (점 레이어 · 엑셀 · CSV 표)', [QgsProcessing.TypeVector]))
+        self.addParameter(QgsProcessingParameterField('XF', 'X (경도) 필드 · 표일 때', parentLayerParameterName='INPUT', optional=True))
+        self.addParameter(QgsProcessingParameterField('YF', 'Y (위도) 필드 · 표일 때', parentLayerParameterName='INPUT', optional=True))
+        self.addParameter(QgsProcessingParameterCrs('INCRS', 'X · Y 좌표계 · 표일 때', defaultValue='EPSG:4326'))
         self.addParameter(QgsProcessingParameterNumber('RADIUS', '가장 가까운 건물을 찾을 거리 (m)', QgsProcessingParameterNumber.Integer,
                                                        int(api.setting('radius', 300)), minValue=1, maxValue=5000))
         self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPoint))
@@ -197,9 +201,21 @@ class Reverse(Base):
             n = label if fields.indexOf(label) < 0 else label + '_1'
             out_names.append(n)
             fields.append(QgsField(n, QVariant.Double if label == '거리m' else QVariant.String))
-        sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, src.wkbType(), src.sourceCrs())
-        tr = QgsCoordinateTransform(src.sourceCrs(), WGS84, context.transformContext())
+        xf, yf = self.parameterAsString(params, 'XF', context), self.parameterAsString(params, 'YF', context)
+        xy = bool(xf and yf)   # 표: X · Y 열로 점을 만듦
+        if not xy and src.wkbType() in (QgsWkbTypes.NoGeometry, QgsWkbTypes.Unknown):
+            raise QgsProcessingException('이 레이어에는 점 모양이 없습니다. X · Y 필드와 좌표계를 고르세요.')
+        crs = self.parameterAsCrs(params, 'INCRS', context) if xy else src.sourceCrs()
+        sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, QgsWkbTypes.Point if xy else src.wkbType(), crs)
+        tr = QgsCoordinateTransform(crs, WGS84, context.transformContext())
         feats = list(src.getFeatures())
+        geoms = {}
+        for f in feats:
+            if xy:
+                x, y = number(str(f[xf]).replace(',', '')), number(str(f[yf]).replace(',', ''))
+                geoms[f.id()] = QgsGeometry.fromPointXY(QgsPointXY(x, y)) if x is not None and y is not None else QgsGeometry()
+            else:
+                geoms[f.id()] = f.geometry()
         total = len(feats) or 1
         quota_note(feedback, len(feats))
         for a, part in self.batches(feats):
@@ -207,8 +223,11 @@ class Reverse(Base):
                 break
             pts = []
             for f in part:
-                g = f.geometry()
-                p = tr.transform(g.centroid().asPoint()) if g and not g.isEmpty() else None
+                g = geoms[f.id()]
+                try:
+                    p = tr.transform(g.centroid().asPoint()) if g and not g.isEmpty() else None
+                except Exception:   # 좌표계를 잘못 고른 값 등
+                    p = None
                 pts.append([round(p.x(), 7), round(p.y(), 7)] if p else [0, 0])
             try:
                 res = api.call('/api/nearby', {'points': pts, 'radius': radius}, feedback)['results']
@@ -220,7 +239,7 @@ class Reverse(Base):
             for f, g in zip(part, res):
                 g = g or {'level': '실패'}
                 o = QgsFeature(fields)
-                o.setGeometry(f.geometry())
+                o.setGeometry(geoms[f.id()])
                 o.setAttributes(f.attributes() + [g.get(k) if k == 'distance_m' else str(g.get(k) or '') for k, _ in REV])
                 sink.addFeature(o, QgsFeatureSink.FastInsert)
             feedback.setProgress(min(a + api.BATCH, len(feats)) / total * 100)

@@ -3,7 +3,7 @@ import os
 
 import math
 
-from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsFeatureSink,
+from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsFeatureRequest, QgsFeatureSink,
                        QgsField, QgsFields, QgsFillSymbol, QgsGeometry, QgsMarkerSymbol, QgsPointXY, QgsProcessing, QgsProcessingAlgorithm,
                        QgsProcessingException, QgsProcessingLayerPostProcessorInterface, QgsProcessingParameterBoolean,
                        QgsProcessingParameterCrs, QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink,
@@ -114,11 +114,12 @@ class Geocode(Base):
         self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어 (CSV · 엑셀 표도 됨)', [QgsProcessing.TypeVector]))
         self.addParameter(QgsProcessingParameterField('FIELD', '주소 필드', parentLayerParameterName='INPUT', type=QgsProcessingParameterField.String))
         self.addParameter(QgsProcessingParameterEnum('BASIS', '좌표 위치', self.BASIS, defaultValue=0))
-        self.addParameter(QgsProcessingParameterCrs('CRS', '출력 좌표계', defaultValue=api.setting('crs', 'EPSG:5179')))
+        self.addParameter(QgsProcessingParameterCrs('CRS', '출력 좌표계', defaultValue=api.setting('crs', 'EPSG:4326')))
         self.addParameter(QgsProcessingParameterBoolean('KEEP', '찾지 못한 행도 남기기 (좌표 비움)', defaultValue=True))
         self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPoint))
 
     def processAlgorithm(self, params, context, feedback):
+        context.setInvalidGeometryCheck(QgsFeatureRequest.GeometryNoCheck)   # 모양이 깨진 행도 그대로 받음 (주소 · 점만 씀)
         src = self.parameterAsSource(params, 'INPUT', context)
         field = self.parameterAsString(params, 'FIELD', context)
         center = self.parameterAsEnum(params, 'BASIS', context) == 0
@@ -193,6 +194,7 @@ class Reverse(Base):
         self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPoint))
 
     def processAlgorithm(self, params, context, feedback):
+        context.setInvalidGeometryCheck(QgsFeatureRequest.GeometryNoCheck)   # 모양이 깨진 행도 그대로 받음 (주소 · 점만 씀)
         src = self.parameterAsSource(params, 'INPUT', context)
         radius = self.parameterAsInt(params, 'RADIUS', context)
         fields = QgsFields(src.fields())
@@ -285,13 +287,19 @@ class Area(Base):
         fields = QgsFields()
         for _, n, num in cols:
             fields.append(QgsField(n, QVariant.Double if num else QVariant.String))
-        sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, QgsWkbTypes.Polygon, UTMK)
+        sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, QgsWkbTypes.MultiPolygon, UTMK)
         for it in items:
             rings = [[QgsPointXY(g[i], g[i + 1]) for i in range(0, len(g) - 1, 2)] for g in it.get('geom') or []]
             if not rings or len(rings[0]) < 3:
                 continue
             o = QgsFeature(fields)
-            o.setGeometry(QgsGeometry.fromPolygonXY(rings))
+            g = QgsGeometry.fromPolygonXY(rings)
+            if not g.isGeosValid():   # 꼬인 · 겹친 테두리는 고쳐서 넣음 (다른 도구에서 '잘못된 도형' 으로 멈추지 않게)
+                g = g.makeValid().convertToType(QgsWkbTypes.PolygonGeometry, True) or QgsGeometry()
+            if g.isEmpty():
+                continue
+            g.convertToMultiType()
+            o.setGeometry(g)
             o.setAttributes([number(it.get(k)) if num else str(it.get(k) or '') for k, _, num in cols])
             sink.addFeature(o, QgsFeatureSink.FastInsert)
         feedback.pushInfo(f'{label} {len(items):,}개' + (' (너무 많아 일부만)' if res.get('truncated') else ''))

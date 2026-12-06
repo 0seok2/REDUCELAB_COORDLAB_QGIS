@@ -1,16 +1,20 @@
-"""프로세싱 툴박스 「좌표랩」: 주소 → 좌표 · 좌표 → 주소"""
-import os
-
+"""프로세싱 툴박스 「좌표랩」: 주소 → 좌표 · 좌표 → 주소 · 반경 건물 · 필지 · 필드별 확대 캡처"""
 import math
+import os
+import re
+from datetime import date
 
 from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsFeatureRequest, QgsFeatureSink,
                        QgsField, QgsFields, QgsFillSymbol, QgsGeometry, QgsMarkerSymbol, QgsPointXY, QgsProcessing, QgsProcessingAlgorithm,
                        QgsProcessingException, QgsProcessingLayerPostProcessorInterface, QgsProcessingParameterBoolean,
                        QgsProcessingParameterCrs, QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink,
                        QgsProcessingParameterFeatureSource, QgsProcessingParameterField, QgsProcessingParameterNumber,
-                       QgsProcessingParameterPoint, QgsProcessingProvider, QgsRendererCategory, QgsWkbTypes)
-from qgis.PyQt.QtCore import QVariant
-from qgis.PyQt.QtGui import QIcon
+                       QgsProcessingParameterPoint, QgsProcessingProvider, QgsRendererCategory, QgsWkbTypes,
+                       QgsLineSymbol, QgsMapRendererCustomPainterJob, QgsMapSettings, QgsProcessingParameterDefinition,
+                       QgsProcessingParameterFolderDestination, QgsProcessingParameterScale, QgsProject, QgsRectangle, QgsSingleSymbolRenderer,
+                       QgsVectorLayer)
+from qgis.PyQt.QtCore import QPointF, QRectF, QSize, Qt, QVariant
+from qgis.PyQt.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPolygonF
 
 from . import api
 
@@ -72,9 +76,9 @@ def number(v):
 def quota_note(feedback, rows):
     """실행 전: 사용량 · 남은 건수. 남은 건수보다 행이 많으면 미리 알림"""
     text, left = api.quota()
-    feedback.pushInfo('사용량: ' + text)
+    feedback.pushInfo('사용량 · ' + text)
     if left is not None and rows > left:
-        feedback.reportError(f'남은 {left:,}건보다 행({rows:,})이 많아 중간에 멈출 수 있습니다. 찾은 건만 세므로 실제로는 조금 더 될 수 있습니다.', False)
+        feedback.reportError(f'경고 · 잔여 {left:,} < 행 {rows:,} (중간 중단 가능 · 성공 건만 차감)', False)
 
 
 class Base(QgsProcessingAlgorithm):
@@ -106,16 +110,18 @@ class Geocode(Base):
         return '1. 주소 → 좌표 (지오코딩)'   # 툴박스는 가나다순 → 번호로 순서 고정
 
     def shortHelpString(self):
-        return ('행정안전부 도로명주소 자료로 건물 단위 좌표를 찾습니다.\n\n'
-                '매칭결과: 정확 · 근사번지 · 건물명 · 도로중심 · 유사도로명 · 읍면동중심 등\n\n'
-                '찾은 건만 사용량에 셉니다. 키가 없으면 이 PC 에서 처음 10,000건을 체험할 수 있습니다 (메뉴 › 플러그인 › 좌표랩 › 설정).')
+        return ('입력: 레이어 · CSV · 엑셀 + 주소 필드\n'
+                '출력: 점 레이어 + 매칭결과 · 도로명 · 지번 · 건물명 · 우편번호 · X · Y\n'
+                '매칭: 정확 · 근사번지 · 건물명 · 도로중심 · 유사도로명 · 읍면동중심 …\n'
+                '자료: 행정안전부 도로명주소 (건물 단위)\n'
+                '사용량: 성공 건만 차감 · 키 없으면 체험 10,000건 (좌표랩 패널 › 설정)')
 
     def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어 (CSV · 엑셀 표도 됨)', [QgsProcessing.TypeVector]))
+        self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어', [QgsProcessing.TypeVector]))
         self.addParameter(QgsProcessingParameterField('FIELD', '주소 필드', parentLayerParameterName='INPUT', type=QgsProcessingParameterField.String))
         self.addParameter(QgsProcessingParameterEnum('BASIS', '좌표 위치', self.BASIS, defaultValue=0))
         self.addParameter(QgsProcessingParameterCrs('CRS', '출력 좌표계', defaultValue=api.setting('crs', 'EPSG:4326')))
-        self.addParameter(QgsProcessingParameterBoolean('KEEP', '찾지 못한 행도 남기기 (좌표 비움)', defaultValue=True))
+        self.addParameter(QgsProcessingParameterBoolean('KEEP', '실패 행 포함', defaultValue=True))
         self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPoint))
 
     def processAlgorithm(self, params, context, feedback):
@@ -149,7 +155,7 @@ class Geocode(Base):
             except api.ApiError as e:
                 if a == 0:
                     raise QgsProcessingException(str(e))
-                feedback.reportError(f'{a:,}행부터 멈췄습니다: {e}. 여기까지 결과는 남깁니다.', True)
+                feedback.reportError(f'중단 · {a:,}행 · {e} (이전 결과 저장)', True)
                 break
             for f, g, text in zip(part, res, q):
                 g = g or {}
@@ -166,8 +172,8 @@ class Geocode(Base):
                 sink.addFeature(o, QgsFeatureSink.FastInsert)
             d = min(a + api.BATCH, len(feats))
             feedback.setProgress(d / total * 100)
-            feedback.pushInfo(f'{d:,} / {len(feats):,}행 · 찾음 {found / d * 100:.1f}%')
-        feedback.pushInfo('사용량: ' + api.quota()[0])
+            feedback.pushInfo(f'{d:,} / {len(feats):,}행 · 성공 {found / d * 100:.1f}%')
+        feedback.pushInfo('사용량 · ' + api.quota()[0])
         Style.attach(context, dest, out_names[0])
         return {'OUTPUT': dest, 'FOUND': found}
 
@@ -180,16 +186,18 @@ class Reverse(Base):
         return '2. 좌표 → 주소 (역지오코딩)'
 
     def shortHelpString(self):
-        return ('점 레이어의 각 점에 그 자리 건물 주소를 붙입니다. 건물이 없으면 필지 지번, 그것도 없으면 정한 거리 안의 가장 가까운 건물.\n\n'
-                '점 레이어면 그대로 쓰고, 엑셀 · CSV 표처럼 모양이 없으면 X · Y 필드와 그 좌표계를 고르세요.\n\n'
-                '찾은방식: 건물 · 필지 · 지번 · 인접 · 실패\n\n지도에서 한 곳만 볼 때는 도구 모음의 [지도에서 주소 보기]를 누르고 지도를 클릭하세요.')
+        return ('입력: 점 레이어, 또는 표 + X · Y 필드 · 좌표계\n'
+                '출력: 도로명 · 지번 · 건물명 · 우편번호 · 찾은방식 · 거리m\n'
+                '순서: 건물 → 필지 지번 → 검색 반경 안 가장 가까운 건물\n'
+                '찾은방식: 건물 · 필지 · 지번 · 인접 · 실패\n'
+                '한 곳만: 좌표랩 패널 › [주소 식별]')
 
     def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어 (점 레이어 · 엑셀 · CSV 표)', [QgsProcessing.TypeVector]))
-        self.addParameter(QgsProcessingParameterField('XF', 'X (경도) 필드 · 표일 때', parentLayerParameterName='INPUT', optional=True))
-        self.addParameter(QgsProcessingParameterField('YF', 'Y (위도) 필드 · 표일 때', parentLayerParameterName='INPUT', optional=True))
-        self.addParameter(QgsProcessingParameterCrs('INCRS', 'X · Y 좌표계 · 표일 때', defaultValue='EPSG:4326'))
-        self.addParameter(QgsProcessingParameterNumber('RADIUS', '가장 가까운 건물을 찾을 거리 (m)', QgsProcessingParameterNumber.Integer,
+        self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어', [QgsProcessing.TypeVector]))
+        self.addParameter(QgsProcessingParameterField('XF', 'X 필드 (표)', parentLayerParameterName='INPUT', optional=True))
+        self.addParameter(QgsProcessingParameterField('YF', 'Y 필드 (표)', parentLayerParameterName='INPUT', optional=True))
+        self.addParameter(QgsProcessingParameterCrs('INCRS', 'X · Y 좌표계 (표)', defaultValue='EPSG:4326'))
+        self.addParameter(QgsProcessingParameterNumber('RADIUS', '검색 반경 (m)', QgsProcessingParameterNumber.Integer,
                                                        int(api.setting('radius', 300)), minValue=1, maxValue=5000))
         self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPoint))
 
@@ -206,7 +214,7 @@ class Reverse(Base):
         xf, yf = self.parameterAsString(params, 'XF', context), self.parameterAsString(params, 'YF', context)
         xy = bool(xf and yf)   # 표: X · Y 열로 점을 만듦
         if not xy and src.wkbType() in (QgsWkbTypes.NoGeometry, QgsWkbTypes.Unknown):
-            raise QgsProcessingException('이 레이어에는 점 모양이 없습니다. X · Y 필드와 좌표계를 고르세요.')
+            raise QgsProcessingException('도형 없음 · X · Y 필드와 좌표계 지정 필요')
         crs = self.parameterAsCrs(params, 'INCRS', context) if xy else src.sourceCrs()
         sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, QgsWkbTypes.Point if xy else src.wkbType(), crs)
         tr = QgsCoordinateTransform(crs, WGS84, context.transformContext())
@@ -236,7 +244,7 @@ class Reverse(Base):
             except api.ApiError as e:
                 if a == 0:
                     raise QgsProcessingException(str(e))
-                feedback.reportError(f'{a:,}행부터 멈췄습니다: {e}. 여기까지 결과는 남깁니다.', True)
+                feedback.reportError(f'중단 · {a:,}행 · {e} (이전 결과 저장)', True)
                 break
             for f, g in zip(part, res):
                 g = g or {'level': '실패'}
@@ -245,7 +253,7 @@ class Reverse(Base):
                 o.setAttributes(f.attributes() + [g.get(k) if k == 'distance_m' else str(g.get(k) or '') for k, _ in REV])
                 sink.addFeature(o, QgsFeatureSink.FastInsert)
             feedback.setProgress(min(a + api.BATCH, len(feats)) / total * 100)
-        feedback.pushInfo('사용량: ' + api.quota()[0])
+        feedback.pushInfo('사용량 · ' + api.quota()[0])
         Style.attach(context, dest, out_names[4])
         return {'OUTPUT': dest}
 
@@ -264,13 +272,14 @@ class Area(Base):
         return '3. 사업지 반경 건물 · 필지'
 
     def shortHelpString(self):
-        return ('지도에서 점을 찍고 반경(m)을 넣으면, 그 원 안에 걸치는 건물(건축물대장 값 포함) 또는 필지(지목 · 면적)를 폴리곤 레이어로 만듭니다.\n\n'
-                '반경은 최대 3,000m. 실행 1번이 분석 1회로 셉니다 (키 없으면 하루 2회 · 무료 회원 하루 10회 · basic 50회 · pro 200회).')
+        return ('입력: 중심점 (… → 지도에서 선택) + 반경 (최대 3,000m)\n'
+                '출력: 원 안 건물 (건축물대장) 또는 필지 (지목 · 면적) 폴리곤\n'
+                '사용량: 실행 1회 = 분석 1회 · 하루 한도: 키 없음 2 · 무료 회원 10 · basic 50 · pro 200')
 
     def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterPoint('CENTER', '중심 (오른쪽 … 버튼 → 지도에서 찍기)'))
+        self.addParameter(QgsProcessingParameterPoint('CENTER', '중심점'))
         self.addParameter(QgsProcessingParameterNumber('RADIUS', '반경 (m)', QgsProcessingParameterNumber.Integer, 300, minValue=10, maxValue=3000))
-        self.addParameter(QgsProcessingParameterEnum('KIND', '가져올 것', [k[0] for k in self.KINDS], defaultValue=0))
+        self.addParameter(QgsProcessingParameterEnum('KIND', '대상', [k[0] for k in self.KINDS], defaultValue=0))
         self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPolygon))
 
     def processAlgorithm(self, params, context, feedback):
@@ -302,9 +311,233 @@ class Area(Base):
             o.setGeometry(g)
             o.setAttributes([number(it.get(k)) if num else str(it.get(k) or '') for k, _, num in cols])
             sink.addFeature(o, QgsFeatureSink.FastInsert)
-        feedback.pushInfo(f'{label} {len(items):,}개' + (' (너무 많아 일부만)' if res.get('truncated') else ''))
+        feedback.pushInfo(f'{label} {len(items):,}개' + (' (상한 초과 · 일부만)' if res.get('truncated') else ''))
         Style.attach(context, dest, '용도' if key == 'buildings' else '지목')
         return {'OUTPUT': dest, 'COUNT': len(items)}
+
+
+class Capture(Base):
+    """아틀라스를 간단하게: 객체마다 확대 → 축척 맞춤 → PNG (+ .pgw) 저장. 레이어 · 스타일은 지금 지도 그대로"""
+    STD = [100, 200, 250, 500, 1000, 1200, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000]
+    PAPER = [('A4 가로', 297, 210), ('A4 세로', 210, 297), ('A3 가로', 420, 297), ('A3 세로', 297, 420)]
+    NOW = '(현재 지도 화면)'
+    MARKS = [('TITLE', '① 제목 (필드값)', True), ('OUTLINE', '② 대상 테두리', True), ('NORTH', '③ 방위표', True),
+             ('SCALEBAR', '④ 축척 막대 · 축척', True), ('FOOTER', '⑤ 좌표계 · 날짜', True), ('DIM', '⑥ 나머지 흐리게', False),
+             ('PGW', '좌표 파일 (.pgw · .prj) 함께 저장', True)]
+
+    def name(self):
+        return 'capture'
+
+    def displayName(self):
+        return '4. 필드별 확대 캡처'
+
+    def shortHelpString(self):
+        return ('입력: 레이어 (선택한 객체만 가능)\n'
+                '동작: 객체마다 확대 → 축척 맞춤 → PNG 저장\n'
+                '출력: {필드값}.png (필드 비우면 레이어명_001) + .pgw\n'
+                '스타일: 지금 지도에 켜진 레이어 · 스타일 그대로 (고급 › 지도 테마)\n'
+                '축척: 비우면 자동 (객체에 맞춘 뒤 표준 축척으로 올림) · 지정하면 고정\n'
+                '기본값: A4 가로 · 300 dpi · 여백 10% (고급)\n'
+                '사용량: 없음 (키 불필요)')
+
+    def flags(self):
+        return super().flags() | QgsProcessingAlgorithm.FlagNoThreading   # 지도 레이어를 그리므로 화면 스레드에서
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어', [QgsProcessing.TypeVectorAnyGeometry]))
+        self.addParameter(QgsProcessingParameterScale('SCALE', '축척 (비우면 자동)', optional=True))
+        self.addParameter(QgsProcessingParameterFolderDestination('FOLDER', '저장 폴더'))
+        themes = [self.NOW] + QgsProject.instance().mapThemeCollection().mapThemes()
+        adv = [QgsProcessingParameterField('NAME', '파일명 · 제목 필드 (비우면 번호)', parentLayerParameterName='INPUT', optional=True),
+               QgsProcessingParameterEnum('THEME', '지도 테마', themes, defaultValue=self.NOW, usesStaticStrings=True),
+               QgsProcessingParameterEnum('PAPER', '용지', [p[0] for p in self.PAPER], defaultValue=0),
+               QgsProcessingParameterNumber('DPI', '해상도 (dpi)', QgsProcessingParameterNumber.Integer, 300, minValue=72, maxValue=600),
+               QgsProcessingParameterNumber('MARGIN', '여백 (%)', QgsProcessingParameterNumber.Integer, 10, minValue=0, maxValue=200)]
+        adv += [QgsProcessingParameterBoolean(k, label, defaultValue=d) for k, label, d in self.MARKS]
+        for p in adv:
+            p.setFlags(p.flags() | QgsProcessingParameterDefinition.FlagAdvanced)
+            self.addParameter(p)
+
+    def processAlgorithm(self, params, context, feedback):
+        src = self.parameterAsSource(params, 'INPUT', context)
+        lyr = self.parameterAsVectorLayer(params, 'INPUT', context)
+        fixed = self.parameterAsDouble(params, 'SCALE', context) if params.get('SCALE') not in (None, '') else 0
+        folder = self.parameterAsString(params, 'FOLDER', context)
+        os.makedirs(folder, exist_ok=True)
+        name_f = self.parameterAsString(params, 'NAME', context)
+        theme = self.parameterAsEnumString(params, 'THEME', context)
+        _, pw, ph = self.PAPER[self.parameterAsEnum(params, 'PAPER', context)]
+        dpi = self.parameterAsInt(params, 'DPI', context)
+        margin = self.parameterAsInt(params, 'MARGIN', context) / 100
+        on = {k: self.parameterAsBool(params, k, context) for k, _, _ in self.MARKS}
+        prj = QgsProject.instance()
+        crs = prj.crs()
+        mtc = prj.mapThemeCollection()
+        if theme and theme != self.NOW and mtc.hasMapTheme(theme):
+            layers, styles = mtc.mapThemeVisibleLayers(theme), mtc.mapThemeStyleOverrides(theme)
+        else:
+            root = prj.layerTreeRoot()
+            shown = set(root.checkedLayers())
+            layers, styles = [x for x in root.layerOrder() if x in shown], {}   # 사용자 레이어 순서 그대로
+        ms = QgsMapSettings()
+        ms.setDestinationCrs(crs)
+        ms.setTransformContext(prj.transformContext())
+        ms.setOutputDpi(dpi)
+        size = QSize(round(pw / 25.4 * dpi), round(ph / 25.4 * dpi))
+        ms.setOutputSize(size)
+        ms.setBackgroundColor(prj.backgroundColor())
+        ms.setLayerStyleOverrides(styles)
+        ms.setFlag(QgsMapSettings.DrawLabeling, True)
+        ms.setFlag(QgsMapSettings.Antialiasing, True)
+        ms.setFlag(QgsMapSettings.DrawSelection, False)   # 선택 노란색은 그림에 안 넣음
+        tr = QgsCoordinateTransform(src.sourceCrs(), crs, context.transformContext())
+        base = re.sub(r'[\\/:*?"<>|]', '_', lyr.name() if lyr else 'capture')
+        feats = list(src.getFeatures())
+        used, n = set(), 0
+        for i, f in enumerate(feats):
+            if feedback.isCanceled():
+                break
+            g = QgsGeometry(f.geometry())
+            if g.isEmpty():
+                continue
+            g.transform(tr)
+            title = str(f[name_f]).strip() if name_f and f[name_f] not in (None, '') and str(f[name_f]) != 'NULL' else ''
+            fn = re.sub(r'[\\/:*?"<>|\s]+', ' ', title).strip() or f'{base}_{i + 1:03d}'
+            k, j = fn, 2
+            while k.lower() in used:   # 같은 이름 → _2, _3
+                k, j = f'{fn}_{j}', j + 1
+            used.add(k.lower())
+            scale = self.frame(ms, g.boundingBox(), fixed, margin)
+            img = QImage(size, QImage.Format_ARGB32)
+            img.setDotsPerMeterX(round(dpi / 0.0254))
+            img.setDotsPerMeterY(round(dpi / 0.0254))
+            img.fill(ms.backgroundColor())
+            extra = ([self.mask(ms.visibleExtent(), g, crs)] if on['DIM'] else []) + ([self.outline(g, crs)] if on['OUTLINE'] else [])
+            ms.setLayers(extra[::-1] + layers)
+            p = QPainter(img)
+            QgsMapRendererCustomPainterJob(ms, p).renderSynchronously()
+            self.marks(p, size, dpi, scale, on, title, crs)
+            p.end()
+            path = os.path.join(folder, k + '.png')
+            if not img.save(path, 'PNG'):
+                raise QgsProcessingException(f'저장 실패 · {path}')
+            if on['PGW']:
+                e, u = ms.visibleExtent(), ms.mapUnitsPerPixel()
+                with open(os.path.join(folder, k + '.pgw'), 'w') as w:
+                    w.write(f'{u}\n0\n0\n{-u}\n{e.xMinimum() + u / 2}\n{e.yMaximum() - u / 2}\n')
+                with open(os.path.join(folder, k + '.prj'), 'w') as w:
+                    w.write(crs.toWkt(QgsCoordinateReferenceSystem.WKT1_ESRI))
+            n += 1
+            feedback.setProgress((i + 1) / len(feats) * 100)
+            feedback.pushInfo(f'{i + 1} / {len(feats)} · {k}.png · 1:{scale:,}')
+        feedback.pushInfo(f'완료 · {n}장 · {folder}')
+        return {'FOLDER': folder, 'COUNT': n}
+
+    def frame(self, ms, box, fixed, margin):
+        """객체 범위(+여백)에 맞춘 뒤 축척을 정해 그 축척대로 범위를 다시 잡음 → 실제 축척"""
+        c = box.center()
+        if box.width() == 0 and box.height() == 0:   # 점: 범위가 없음 → 자동이면 1:1,000
+            box = QgsRectangle(c.x() - 1, c.y() - 1, c.x() + 1, c.y() + 1)
+            want = fixed or 1000
+        else:
+            box = QgsRectangle(box)
+            box.grow(max(box.width(), box.height()) * margin / 2)
+            want = fixed
+        ms.setExtent(box)
+        s0 = ms.scale()
+        if not want:
+            want = next((s for s in self.STD if s >= s0 * 0.999), math.ceil(s0 / 1e6) * 1e6)
+        r = QgsRectangle(box)
+        r.scale(want / s0, c)
+        ms.setExtent(r)
+        return int(round(want))
+
+    @staticmethod
+    def outline(g, crs):
+        kind = 'Point' if g.type() == QgsWkbTypes.PointGeometry else 'LineString' if g.type() == QgsWkbTypes.LineGeometry else 'Polygon'
+        lyr = QgsVectorLayer(kind + '?crs=' + crs.authid(), 'outline', 'memory')
+        ft = QgsFeature()
+        ft.setGeometry(g)
+        lyr.dataProvider().addFeatures([ft])
+        sym = {'Point': lambda: QgsMarkerSymbol.createSimple({'name': 'circle', 'color': '0,0,0,0', 'outline_color': '#f2c200', 'outline_width': '1', 'size': '6'}),
+               'LineString': lambda: QgsLineSymbol.createSimple({'color': '#f2c200', 'width': '1.2'}),
+               'Polygon': lambda: QgsFillSymbol.createSimple({'style': 'no', 'outline_color': '#f2c200', 'outline_width': '1.2'})}[kind]()
+        lyr.setRenderer(QgsSingleSymbolRenderer(sym))
+        return lyr
+
+    @staticmethod
+    def mask(ext, g, crs):
+        lyr = QgsVectorLayer('Polygon?crs=' + crs.authid(), 'mask', 'memory')
+        big = QgsRectangle(ext)
+        big.grow(max(ext.width(), ext.height()))
+        ft = QgsFeature()
+        ft.setGeometry(QgsGeometry.fromRect(big).difference(g) if g.type() == QgsWkbTypes.PolygonGeometry else QgsGeometry.fromRect(big).difference(g.buffer(ext.width() / 40, 8)))
+        lyr.dataProvider().addFeatures([ft])
+        lyr.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({'color': '255,255,255,140', 'outline_style': 'no'})))
+        return lyr
+
+    @staticmethod
+    def marks(p, size, dpi, scale, on, title, crs):
+        """제목 · 방위표 · 축척 막대 · 좌표계 · 날짜 (mm 단위로 정해 dpi 로 바꿈 → 용지 · 해상도가 달라도 같은 크기)"""
+        mm = dpi / 25.4
+        W, H = size.width(), size.height()
+        p.setRenderHint(QPainter.Antialiasing)
+        pad = 5 * mm
+
+        def font(pt, bold=False):
+            fo = QFont()
+            fo.setPixelSize(max(1, round(pt * dpi / 72)))
+            fo.setBold(bold)
+            p.setFont(fo)
+            return p.fontMetrics()
+
+        def box(r):
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 230))
+            p.drawRect(r)
+
+        if on['TITLE'] and title:
+            fm = font(14, True)
+            r = QRectF(pad, pad, fm.horizontalAdvance(title) + 4 * mm, fm.height() + 2 * mm)
+            box(r)
+            p.setPen(QColor('#111'))
+            p.drawText(r, Qt.AlignCenter, title)
+        if on['NORTH']:
+            x, y, s = W - pad - 4 * mm, pad, 4 * mm
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor('#222'))
+            p.drawPolygon(QPolygonF([QPointF(x, y), QPointF(x + s, y + 3 * s), QPointF(x, y + 2.3 * s), QPointF(x - s, y + 3 * s)]))
+            font(9, True)
+            p.setPen(QColor('#222'))
+            p.drawText(QRectF(x - 3 * mm, y + 3 * s, 6 * mm, 5 * mm), Qt.AlignCenter, 'N')
+        if on['SCALEBAR']:
+            mpp = scale * 25.4 / dpi / 1000   # 그림 1픽셀 = 실제 m
+            target = W * 0.18 * mpp
+            e = 10 ** math.floor(math.log10(target))
+            L = max(m * e for m in (1, 2, 5) if m * e <= target)
+            px = L / mpp
+            unit = (lambda v: f'{v / 1000:g} km') if L >= 1000 else (lambda v: f'{v:g} m')
+            fm = font(8)
+            lab = f'1:{scale:,}'
+            r = QRectF(pad, H - pad - 11 * mm, px + fm.horizontalAdvance(lab) + 10 * mm, 11 * mm)
+            box(r)
+            bx, by, bh = pad + 3 * mm, H - pad - 4 * mm, 1.6 * mm
+            p.setPen(QPen(QColor('#222'), max(1, 0.2 * mm)))
+            p.setBrush(QColor('#222'))
+            p.drawRect(QRectF(bx, by, px / 2, bh))
+            p.setBrush(QColor('#fff'))
+            p.drawRect(QRectF(bx + px / 2, by, px / 2, bh))
+            for t, xx in (('0', bx), (unit(L / 2), bx + px / 2), (unit(L), bx + px)):
+                p.drawText(QRectF(xx - 15 * mm, by - 5.5 * mm, 30 * mm, 5 * mm), Qt.AlignCenter, t)
+            font(10, True)
+            p.drawText(QRectF(bx + px + 4 * mm, by - 3 * mm, 40 * mm, 7 * mm), Qt.AlignLeft | Qt.AlignVCenter, lab)
+        if on['FOOTER']:
+            t = f'{crs.authid()} · {date.today():%Y-%m-%d} · 좌표랩'
+            fm = font(7)
+            r = QRectF(W - pad - fm.horizontalAdvance(t) - 3 * mm, H - pad - fm.height() - 1.5 * mm, fm.horizontalAdvance(t) + 3 * mm, fm.height() + 1.5 * mm)
+            box(r)
+            p.setPen(QColor('#444'))
+            p.drawText(r, Qt.AlignCenter, t)
 
 
 class Provider(QgsProcessingProvider):
@@ -321,3 +554,4 @@ class Provider(QgsProcessingProvider):
         self.addAlgorithm(Geocode())
         self.addAlgorithm(Reverse())
         self.addAlgorithm(Area())
+        self.addAlgorithm(Capture())

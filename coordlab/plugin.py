@@ -1,4 +1,4 @@
-"""좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 설정"""
+"""좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 좌표랩 패널"""
 import html
 import os
 from datetime import datetime
@@ -9,14 +9,16 @@ from qgis.core import (NULL, Qgis, QgsApplication, QgsCoordinateReferenceSystem,
 from qgis.gui import QgsMapToolEmitPoint, QgsProjectionSelectionWidget
 from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon
-from qgis.PyQt.QtWidgets import (QAction, QApplication, QComboBox, QDockWidget, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                                 QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget)
+from qgis.PyQt.QtWidgets import (QAbstractItemView, QAction, QApplication, QCheckBox, QDockWidget, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                                 QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
+                                 QVBoxLayout, QWidget)
 
 from . import api
 from .algs import Provider
 
 ICON = os.path.join(os.path.dirname(__file__), 'icon.png')
 PIN = os.path.join(os.path.dirname(__file__), 'pick.svg')
+VERSION = next((l.split('=', 1)[1].strip() for l in open(os.path.join(os.path.dirname(__file__), 'metadata.txt'), encoding='utf-8') if l.startswith('version=')), '')
 
 
 class Search(QgsLocatorFilter):
@@ -69,9 +71,13 @@ class Search(QgsLocatorFilter):
 
 
 FIELDS = [('번호', QVariant.Int), ('도로명주소', QVariant.String), ('지번', QVariant.String), ('건물명', QVariant.String), ('우편번호', QVariant.String),
-          ('찾은방식', QVariant.String), ('거리_m', QVariant.Double), ('경도', QVariant.Double), ('위도', QVariant.Double), ('찍은시각', QVariant.String)]
+          ('찾은방식', QVariant.String), ('거리_m', QVariant.Double), ('경도', QVariant.Double), ('위도', QVariant.Double), ('식별일시', QVariant.String)]
 TAG = 'coordlab_pick'   # 이 표시가 붙은 레이어 하나에 계속 쌓음
-WAIT = '찾는 중…'
+NAME = '좌표랩_식별지점'
+WAIT = '조회 중…'
+XY = '좌표만'          # 주소 검색을 끄고 찍은 점 (사용량 없음)
+NOADDR = (WAIT, XY, '오류', '실패')
+COLS = ['#', '주소', '건물명', '매칭', '']
 
 
 def short(addr):
@@ -87,25 +93,36 @@ def val(f, n):
     return '' if v is None or v == NULL else v
 
 
-class SettingsBox(QWidget):
-    """설정 · 사용량: 바꾸는 즉시 저장 (확인 버튼 없음)"""
+class Num(QTableWidgetItem):
+    """번호 칸은 숫자로 정렬 (글자 정렬이면 10 이 2 보다 앞)"""
 
-    def __init__(self):
+    def __lt__(self, other):
+        return (self.data(Qt.UserRole + 1) or 0) < (other.data(Qt.UserRole + 1) or 0)
+
+
+class SettingsBox(QWidget):
+    """설정 탭: 바꾸는 즉시 저장 (확인 버튼 없음)"""
+
+    def __init__(self, corner):
         super().__init__()
-        f = QFormLayout(self)
-        f.setContentsMargins(0, 0, 0, 0)
+        self.corner = corner   # 탭 줄 오른쪽 「잔여 9,726」
+        v = QVBoxLayout(self)
+        f = QFormLayout()
+        v.addLayout(f)
         self.key = QLineEdit(api.setting('key'))
         self.key.setEchoMode(QLineEdit.PasswordEchoOnEdit)
-        self.key.setPlaceholderText('비워 두면 이 PC 체험 10,000건')
+        self.key.setPlaceholderText('미입력 시 체험판')
+        self.key.setToolTip('내 계정 › API 키 붙여 넣기. 비우면 이 PC 체험 10,000건')
         self.key.editingFinished.connect(self.save_key)
-        f.addRow('API 키', self.key)
-        hint = QLabel(f'좌표랩 홈페이지 › 내 계정에서 복사 · <a href="{api.SITE}/login.html?join">가입하고 키 받기</a>')
-        hint.setOpenExternalLinks(True)
-        hint.setWordWrap(True)
-        f.addRow('', hint)
+        h = QHBoxLayout()
+        h.addWidget(self.key, 1)
+        b = QPushButton('키 발급')
+        b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(api.SITE + '/login.html?join')))
+        h.addWidget(b)
+        f.addRow('API 키', h)
         self.used = QLabel('—')
         self.used.setWordWrap(True)
-        f.addRow('사용량', self.used)
+        f.addRow('요금제', self.used)
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
         self.bar.setMaximumHeight(6)
@@ -113,17 +130,20 @@ class SettingsBox(QWidget):
         self.crs = QgsProjectionSelectionWidget()
         self.crs.setCrs(QgsCoordinateReferenceSystem(api.setting('crs', 'EPSG:4326')))
         self.crs.crsChanged.connect(lambda c: api.set_setting('crs', c.authid() or 'EPSG:4326'))
-        f.addRow('기본 좌표계', self.crs)
+        self.crs.setToolTip('처리 도구 결과의 기본 좌표계')
+        f.addRow('좌표계', self.crs)
         self.radius = QSpinBox()
         self.radius.setRange(1, 5000)
         self.radius.setSuffix(' m')
         self.radius.setValue(int(api.setting('radius', 300)))
         self.radius.valueChanged.connect(lambda v: api.set_setting('radius', v))
-        self.radius.setToolTip('찍은 자리(또는 표의 좌표)가 건물 위가 아니면 이 거리 안에서 가장 가까운 건물 주소를 붙입니다. 없으면 찾은방식이 「실패」')
-        f.addRow('주소 찾을 거리', self.radius)
-        links = QLabel(f'<a href="{api.SITE}/">내 계정</a> · <a href="{api.SITE}/help.html#qgis">도움말</a> · <a href="mailto:reducelab@naver.com">문의</a>')
+        self.radius.setToolTip('건물 위가 아니면 이 반경 안 가장 가까운 건물 주소 (없으면 실패)')
+        f.addRow('검색 반경', self.radius)
+        links = QLabel(f'<a href="{api.SITE}/">내 계정</a> · <a href="{api.SITE}/help.html#qgis">도움말</a> · <a href="mailto:reducelab@naver.com">문의</a>'
+                       f'<span style="color:#888"> · v{VERSION}</span>')
         links.setOpenExternalLinks(True)
-        f.addRow('', links)
+        v.addWidget(links)
+        v.addStretch(1)
         self.later = QTimer(self)   # 연달아 찍을 때는 마지막에 한 번만 사용량을 다시 물음
         self.later.setSingleShot(True)
         self.later.setInterval(1500)
@@ -136,24 +156,22 @@ class SettingsBox(QWidget):
             self.check()
 
     def check(self):
-        self.used.setText('확인 중…')
+        self.used.setText('조회 중…')
         api.call_async('/api/license', None, self.show_usage)
 
     def show_usage(self, r, err):
         if err:
-            return self.used.setText(f'연결하지 못했습니다: {err}')
+            self.corner.setText('')
+            return self.used.setText(f'연결 실패 · {err}')
         used, lim = int(r.get('used') or 0), int(r.get('limit') or 0)
-        left = f'<b>남은 {max(0, lim - used):,}건</b>'
-        if r.get('key') and r.get('plan') not in (None, 'free'):
-            self.used.setText(f"{html.escape(r.get('name') or '')} · {str(r.get('plan')).upper()} · 오늘 {used:,} / {lim:,}건 · {left}")
-        else:
-            self.used.setText(f"{'무료 회원 키' if r.get('key') else '키 없음'} · 체험 {used:,} / {lim:,}건 · {left}")
+        self.used.setText(api.plan_text(r))
+        self.corner.setText(f'잔여 {max(0, lim - used):,}')
         self.bar.setMaximum(max(lim, 1))
         self.bar.setValue(min(used, lim))
 
 
 class Panel(QDockWidget):
-    """「좌표랩」 패널: 지도에서 주소 보기 · 설정 · 사용량 · 찍은 곳 기록 (기록 = 「좌표랩 찍은 곳」 점 레이어)"""
+    """「좌표랩」 패널: [주소 식별] · 식별 결과 표 · 설정 (식별 결과 = 「좌표랩_식별지점」 점 레이어)"""
 
     def __init__(self, iface, pick):
         super().__init__('좌표랩', iface.mainWindow())
@@ -161,66 +179,77 @@ class Panel(QDockWidget):
         self.iface = iface
         w = QWidget()
         v = QVBoxLayout(w)
+        h = QHBoxLayout()
         tb = QToolButton()
-        tb.setDefaultAction(pick)   # 도구 모음 버튼과 같이 켜지고 꺼짐
+        tb.setDefaultAction(pick)   # 메뉴의 [주소 식별]과 같이 켜지고 꺼짐
         tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         tb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         tb.setMinimumHeight(30)
-        v.addWidget(tb)
-        self.fold = QToolButton()
-        self.fold.setText('설정 · 사용량')
-        self.fold.setCheckable(True)
-        self.fold.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.fold.setStyleSheet('QToolButton{border:0;font-weight:bold}')
-        v.addWidget(self.fold)
-        self.settings = SettingsBox()
-        v.addWidget(self.settings)
-        self.fold.toggled.connect(self.folded)
-        self.fold.setChecked(api.setting('fold', 'true') != 'false')
-        self.folded(self.fold.isChecked())
-        self.card = QLabel('[지도에서 주소 보기]를 켜고 지도를 누르면 그 자리 주소가 여기에 나오고, 「좌표랩 찍은 곳」 레이어에 점이 하나씩 쌓입니다.')
+        h.addWidget(tb, 1)
+        self.lookup = QCheckBox('주소 검색')
+        self.lookup.setToolTip('끄면 점 · 좌표 · 로드뷰만 (사용량 0, 키 불필요)')
+        self.lookup.setChecked(api.setting('lookup', 'true') != 'false')
+        self.lookup.toggled.connect(lambda on: api.set_setting('lookup', 'true' if on else 'false'))
+        h.addWidget(self.lookup)
+        v.addLayout(h)
+        self.tabs = QTabWidget()
+        corner = QLabel()
+        corner.setStyleSheet('color:#777;padding:0 4px')
+        self.tabs.setCornerWidget(corner)
+        v.addWidget(self.tabs, 1)
+
+        page = QWidget()
+        pv = QVBoxLayout(page)
+        pv.setContentsMargins(4, 6, 4, 4)
+        self.card = QLabel()
         self.card.setWordWrap(True)
         self.card.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.card.setStyleSheet('QLabel{background:#fff;border:1px solid #cfd6de;border-radius:4px;padding:8px}')
-        v.addWidget(self.card)
+        pv.addWidget(self.card)
         self.btns = []
-        for row in (('도로명 복사', '지번', '좌표'), ('로드뷰', '카카오맵', '이 점 지우기')):
+        for row in (('도로명 복사', '지번 복사', '좌표 복사'), ('로드뷰', '카카오맵', '삭제')):
             h = QHBoxLayout()
             for name in row:
                 b = QPushButton(name)
                 b.clicked.connect(lambda _, n=name: self.act(n))
                 h.addWidget(b)
                 self.btns.append(b)
-            v.addLayout(h)
+            pv.addLayout(h)
+        self.table = QTableWidget(0, len(COLS))
+        self.table.setHorizontalHeaderLabels(COLS)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(20)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideRight)
+        hd = self.table.horizontalHeader()
+        hd.setSectionResizeMode(QHeaderView.Interactive)
+        hd.setSectionResizeMode(1, QHeaderView.Stretch)
+        for c, wd in ((0, 36), (2, 110), (3, 44), (4, 26)):
+            self.table.setColumnWidth(c, wd)
+        self.table.horizontalHeaderItem(4).setToolTip('로드뷰')
+        self.table.sortItems(int(api.setting('sortcol', 0)), Qt.SortOrder(int(api.setting('sortord', 0))))
+        self.table.setSortingEnabled(True)   # 머리글 클릭 = 정렬 ▲▼
+        hd.sortIndicatorChanged.connect(lambda c, o: (api.set_setting('sortcol', c), api.set_setting('sortord', int(o))))
+        self.table.currentCellChanged.connect(lambda *_: self.show_cur())
+        self.table.cellClicked.connect(lambda r, c: c == 4 and self.act('로드뷰'))
+        self.table.cellDoubleClicked.connect(lambda *_: self.act('로드뷰'))
+        pv.addWidget(self.table, 1)
         h = QHBoxLayout()
-        h.addWidget(QLabel('찍은 곳'))
-        self.sort = QComboBox()
-        self.sort.addItems(['최신순', '번호순'])
-        self.sort.setCurrentIndex(int(api.setting('sort', 0)))
-        self.sort.currentIndexChanged.connect(lambda i: (api.set_setting('sort', i), self.refresh()))
-        h.addStretch(1)
-        h.addWidget(self.sort)
-        v.addLayout(h)
-        self.list = QListWidget()
-        self.list.currentItemChanged.connect(lambda *_: self.show_cur())
-        self.list.itemDoubleClicked.connect(lambda *_: self.act('로드뷰'))
-        self.list.setToolTip('누르면 위에 자세히 · 두 번 누르면 로드뷰')
-        v.addWidget(self.list, 1)
-        h = QHBoxLayout()
-        for name in ('전체 복사', '모두 지우기'):
+        for name in ('전체 복사', '전체 삭제'):
             b = QPushButton(name)
             b.clicked.connect(lambda _, n=name: self.act(n))
             h.addWidget(b)
-        v.addLayout(h)
+        pv.addLayout(h)
+        self.tabs.addTab(page, '식별 결과')
+        self.settings = SettingsBox(corner)
+        self.tabs.addTab(self.settings, '설정')
         self.setWidget(w)
         QgsProject.instance().layersRemoved.connect(self.sync)   # 레이어를 지우거나 다른 프로젝트를 열면 목록도 맞춤
         QgsProject.instance().readProject.connect(self.sync)
         self.refresh()
-
-    def folded(self, on):
-        self.fold.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
-        self.settings.setVisible(on)
-        api.set_setting('fold', 'true' if on else 'false')
 
     def sync(self, *_):
         self.refresh()
@@ -228,10 +257,16 @@ class Panel(QDockWidget):
     def layer(self, make=False):
         for lyr in QgsProject.instance().mapLayers().values():
             if lyr.customProperty(TAG):
+                i = lyr.fields().indexOf('찍은시각')   # 0.5.0 이하에서 만든 레이어
+                if i >= 0:
+                    lyr.dataProvider().renameAttributes({i: '식별일시'})
+                    lyr.updateFields()
+                    if lyr.name() == '좌표랩 찍은 곳':
+                        lyr.setName(NAME)
                 return lyr
         if not make:
             return None
-        lyr = QgsVectorLayer('Point?crs=EPSG:4326', '좌표랩 찍은 곳', 'memory')
+        lyr = QgsVectorLayer('Point?crs=EPSG:4326', NAME, 'memory')
         lyr.dataProvider().addAttributes([QgsField(n, t) for n, t in FIELDS])
         lyr.updateFields()
         lyr.setCustomProperty(TAG, True)
@@ -251,12 +286,12 @@ class Panel(QDockWidget):
         QgsProject.instance().addMapLayer(lyr)
         return lyr
 
-    def add_wait(self, lon, lat):
-        """누르자마자 점부터 찍고(「찾는 중…」) 번호를 돌려줌 → 주소는 응답이 오면 fill"""
+    def add_point(self, lon, lat, how):
+        """누르자마자 점부터 찍고 fid 를 돌려줌 → 주소는 응답이 오면 fill"""
         lyr = self.layer(True)
         f = QgsFeature(lyr.fields())
         n = max([x['번호'] or 0 for x in lyr.getFeatures()] or [0]) + 1
-        f.setAttributes([n, '', '', '', '', WAIT, None, round(lon, 7), round(lat, 7), datetime.now().strftime('%Y-%m-%d %H:%M:%S')])
+        f.setAttributes([n, '', '', '', '', how, None, round(lon, 7), round(lat, 7), datetime.now().strftime('%Y-%m-%d %H:%M:%S')])
         f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(lon, lat)))
         ok, out = lyr.dataProvider().addFeatures([f])
         lyr.triggerRepaint()
@@ -270,7 +305,7 @@ class Panel(QDockWidget):
             return   # 그새 지운 점
         idx = lyr.fields().indexOf
         if err:
-            vals = {idx('찾은방식'): '오류', idx('도로명주소'): err}
+            vals = {idx('찾은방식'): '오류', idx('건물명'): err}
         elif not g or g.get('level') == '실패':
             vals = {idx('찾은방식'): '실패'}
         else:
@@ -278,46 +313,63 @@ class Panel(QDockWidget):
                     idx('우편번호'): g.get('zip') or '', idx('찾은방식'): g.get('level') or '', idx('거리_m'): round(g.get('distance_m') or 0, 1)}
         lyr.dataProvider().changeAttributeValues({fid: vals})
         lyr.triggerRepaint()
-        it = self.list.currentItem()
-        self.refresh(it.data(Qt.UserRole) if it else fid)
+        self.refresh()
+
+    def cur_fid(self):
+        r = self.table.currentRow()
+        it = self.table.item(r, 0) if r >= 0 else None
+        return it.data(Qt.UserRole) if it else None
 
     def refresh(self, fid=None):
         lyr = self.layer()
-        feats = sorted(lyr.getFeatures(), key=lambda x: x['번호'] or 0, reverse=self.sort.currentIndex() == 0) if lyr else []
-        if fid is None and self.list.currentItem():
-            fid = self.list.currentItem().data(Qt.UserRole)
-        self.list.blockSignals(True)
-        self.list.clear()
-        for f in feats:
-            name = short(val(f, '도로명주소') or val(f, '지번')) if val(f, '찾은방식') not in (WAIT, '오류', '실패') \
-                else f"{val(f, '찾은방식')}  ({f['위도']:.5f}, {f['경도']:.5f})"
-            it = QListWidgetItem(f"{f['번호']}   {name}" + (f"\n      {f['건물명']}" if val(f, '건물명') else ''))
-            it.setData(Qt.UserRole, f.id())
-            self.list.addItem(it)
-            if f.id() == fid:
-                self.list.setCurrentItem(it)
-        if not self.list.currentItem() and self.list.count():
-            self.list.setCurrentRow(0)
-        self.list.blockSignals(False)
+        feats = list(lyr.getFeatures()) if lyr else []
+        if fid is None:
+            fid = self.cur_fid()
+        t = self.table
+        t.blockSignals(True)
+        t.setSortingEnabled(False)
+        t.setRowCount(len(feats))
+        for r, f in enumerate(feats):
+            how = val(f, '찾은방식')
+            addr = short(val(f, '도로명주소') or val(f, '지번')) if how not in NOADDR else f"{f['위도']:.5f}, {f['경도']:.5f}"
+            n = Num(str(f['번호']))
+            n.setData(Qt.UserRole, f.id())
+            n.setData(Qt.UserRole + 1, f['번호'])
+            n.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            rv = QTableWidgetItem('⊕')
+            rv.setForeground(QColor('#2a72c4'))
+            rv.setTextAlignment(Qt.AlignCenter)
+            rv.setToolTip('로드뷰')
+            bld = QTableWidgetItem('' if how == '오류' else val(f, '건물명'))
+            bld.setForeground(QColor('#777'))
+            for c, it in enumerate((n, QTableWidgetItem(addr), bld, QTableWidgetItem(how), rv)):
+                t.setItem(r, c, it)
+        t.setSortingEnabled(True)
+        row = next((r for r in range(t.rowCount()) if t.item(r, 0).data(Qt.UserRole) == fid), 0 if feats else -1)
+        if row >= 0:
+            t.setCurrentCell(row, 1)
+            t.scrollToItem(t.item(row, 0))
+        t.blockSignals(False)
+        self.tabs.setTabText(0, f'식별 결과 {len(feats)}' if feats else '식별 결과')
         self.show_cur()
 
     def cur(self):
-        lyr, it = self.layer(), self.list.currentItem()
-        return lyr.getFeature(it.data(Qt.UserRole)) if lyr and it else None
+        lyr, fid = self.layer(), self.cur_fid()
+        return lyr.getFeature(fid) if lyr and fid is not None else None
 
     def show_cur(self):
         f = self.cur()
         for b in self.btns:
             b.setEnabled(bool(f))
         if not f:
-            return
+            return self.card.setText('식별 결과 없음 · [주소 식별] 후 지도 클릭')
         self.layer().selectByIds([f.id()])
         how = val(f, '찾은방식')
-        kv = [('지번', short(val(f, '지번'))), ('건물명', val(f, '건물명')), ('우편번호', val(f, '우편번호')),
-              ('찾은방식', f"{how} ({f['거리_m']:,.0f}m)" if val(f, '거리_m') else how), ('좌표', f"{f['위도']:.6f}, {f['경도']:.6f}")]
+        kv = [('지번', short(val(f, '지번'))), ('건물명', val(f, '건물명')) if how != '오류' else ('오류', val(f, '건물명')),
+              ('매칭', f"{how} · {f['거리_m']:,.0f}m" if val(f, '거리_m') != '' else how), ('좌표', f"{f['위도']:.6f}, {f['경도']:.6f}")]
         title = short(val(f, '도로명주소') or val(f, '지번')) or how
         self.card.setText(f"<b style='font-size:13px'>{f['번호']} · {html.escape(title)}</b><table style='margin-top:4px'>"
-                          + ''.join(f"<tr><td style='color:#777;padding-right:8px'>{k}</td><td>{html.escape(str(v))}</td></tr>" for k, v in kv) + '</table>')
+                          + ''.join(f"<tr><td style='color:#777;padding-right:8px'>{k}</td><td>{html.escape(str(v))}</td></tr>" for k, v in kv if v != '') + '</table>')
 
     def act(self, name):
         f, lyr = self.cur(), self.layer()
@@ -325,9 +377,9 @@ class Panel(QDockWidget):
             rows = sorted(lyr.getFeatures(), key=lambda x: x['번호'] or 0) if lyr else []
             txt = '\n'.join(['\t'.join(n for n, _ in FIELDS)] + ['\t'.join(str(val(x, n)) for n, _ in FIELDS) for x in rows])
             QApplication.clipboard().setText(txt)
-            return self.iface.messageBar().pushMessage('좌표랩', f'{len(rows)}곳을 복사했습니다 (엑셀에 붙여 넣기)', Qgis.Success, 4)
-        if name == '모두 지우기':
-            if lyr and QMessageBox.question(self, '좌표랩', f'찍은 곳 {lyr.featureCount()}개를 모두 지울까요?') == QMessageBox.Yes:
+            return self.iface.messageBar().pushMessage('좌표랩', f'{len(rows)}건 복사 (엑셀 붙여 넣기)', Qgis.Success, 4)
+        if name == '전체 삭제':
+            if lyr and QMessageBox.question(self, '좌표랩', f'식별 결과 {lyr.featureCount()}건 전체 삭제?') == QMessageBox.Yes:
                 lyr.dataProvider().truncate()
                 lyr.triggerRepaint()
                 self.refresh()
@@ -335,23 +387,23 @@ class Panel(QDockWidget):
         if not f:
             return
         lat, lon = f['위도'], f['경도']
-        if name in ('도로명 복사', '지번', '좌표'):
-            QApplication.clipboard().setText({'도로명 복사': val(f, '도로명주소') or val(f, '지번'), '지번': val(f, '지번'), '좌표': f'{lat:.6f}, {lon:.6f}'}[name])
-            self.iface.messageBar().pushMessage('좌표랩', '복사했습니다', Qgis.Success, 2)
+        if name.endswith('복사'):
+            QApplication.clipboard().setText({'도로명 복사': val(f, '도로명주소') or val(f, '지번'), '지번 복사': val(f, '지번'), '좌표 복사': f'{lat:.6f}, {lon:.6f}'}[name])
+            self.iface.messageBar().pushMessage('좌표랩', '복사됨', Qgis.Success, 2)
         elif name == '로드뷰':
             QDesktopServices.openUrl(QUrl(f'https://map.kakao.com/link/roadview/{lat},{lon}'))
         elif name == '카카오맵':
-            nm = QUrl.toPercentEncoding((val(f, '건물명') or short(val(f, '도로명주소')) or '좌표랩').replace(',', ' ')).data().decode()
+            nm = ((val(f, '건물명') if val(f, '찾은방식') != '오류' else '') or short(val(f, '도로명주소')) or '좌표랩').replace(',', ' ')
+            nm = QUrl.toPercentEncoding(nm).data().decode()
             QDesktopServices.openUrl(QUrl(f'https://map.kakao.com/link/map/{nm},{lat},{lon}'))
-        elif name == '이 점 지우기':
+        elif name == '삭제':
             lyr.dataProvider().deleteFeatures([f.id()])
             lyr.triggerRepaint()
-            self.list.setCurrentItem(None)
-            self.refresh()
+            self.refresh(-1)
 
 
 class Pick(QgsMapToolEmitPoint):
-    """[지도에서 주소 보기]: 누르자마자 점을 찍고, 주소는 화면을 멈추지 않고 받아 와서 채움 (연달아 눌러도 밀리지 않음)"""
+    """[주소 식별]: 누르자마자 점을 찍고, 주소는 화면을 멈추지 않고 받아 와서 채움. 「주소 검색」을 끄면 점만 (사용량 없음)"""
 
     def __init__(self, iface, action):
         super().__init__(iface.mapCanvas())
@@ -365,7 +417,9 @@ class Pick(QgsMapToolEmitPoint):
         p = QgsCoordinateTransform(canvas.mapSettings().destinationCrs(), QgsCoordinateReferenceSystem('EPSG:4326'), QgsProject.instance()).transform(point)
         self.panel.show()
         self.panel.raise_()
-        fid = self.panel.add_wait(p.x(), p.y())
+        if not self.panel.lookup.isChecked():
+            return self.panel.add_point(p.x(), p.y(), XY)
+        fid = self.panel.add_point(p.x(), p.y(), WAIT)
 
         def done(r, err):
             g = None if err else ((r.get('results') or [None])[0] or {})
@@ -390,9 +444,9 @@ class CoordLab:
         self.search = Search(self.iface)
         self.iface.registerLocatorFilter(self.search)
         win = self.iface.mainWindow()
-        self.pick = QAction(QIcon(PIN), '지도에서 주소 보기', win)
+        self.pick = QAction(QIcon(PIN), '주소 식별', win)
         self.pick.setCheckable(True)
-        self.pick.setToolTip('좌표랩: 지도를 누를 때마다 그 자리 주소를 「좌표랩 찍은 곳」 레이어에 쌓음 (1건씩 사용량)')
+        self.pick.setToolTip('지도 클릭 → 주소 식별 · 「좌표랩_식별지점」에 점 추가')
         self.tool = Pick(self.iface, self.pick)
         self.panel = Panel(self.iface, self.pick)
         self.tool.panel = self.panel
@@ -400,17 +454,16 @@ class CoordLab:
         self.panel.hide()
         self.pick.triggered.connect(lambda on: self.iface.mapCanvas().setMapTool(self.tool) if on else self.iface.mapCanvas().unsetMapTool(self.tool))
         self.pick.toggled.connect(lambda on: on and (self.panel.show(), self.panel.raise_()))
-        self.action = self.panel.toggleViewAction()   # 「좌표랩 패널」: 설정 · 사용량 · 찍은 곳이 한 패널에
+        self.action = self.panel.toggleViewAction()   # 도구 모음에는 이 아이콘 하나만 (누르면 패널 열고 닫기)
         self.action.setIcon(QIcon(ICON))
         self.action.setText('좌표랩 패널')
-        self.action.setToolTip('좌표랩: 지도에서 주소 보기 · 설정 · 사용량 · 찍은 곳')
+        self.action.setToolTip('좌표랩 · 주소 식별 · 설정')
         self.iface.addPluginToMenu('좌표랩', self.action)
         self.iface.addPluginToMenu('좌표랩', self.pick)
         self.bar = self.iface.addToolBar('좌표랩')
         self.bar.setObjectName('CoordLabToolbar')
-        self.bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.bar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self.bar.addAction(self.action)
-        self.bar.addAction(self.pick)
         self.help = QAction('도움말', win)
         self.help.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(api.SITE + '/help.html#qgis')))
         self.iface.addPluginToMenu('좌표랩', self.help)

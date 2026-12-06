@@ -1,17 +1,37 @@
 [general]
 name=좌표랩 (CoordLab)
 qgisMinimumVersion=3.22
-description=Korean address geocoding: address → coordinates, coordinates → address, and address search (좌표랩)
-about=한국 주소를 좌표로, 좌표를 주소로 바꿉니다. 행정안전부 도로명주소 자료로 건물 단위 좌표를 찾고, 매칭결과(정확 · 근사번지 · 건물명 · 도로중심 · 유사도로명 …)를 함께 붙입니다. 프로세싱 툴박스 「좌표랩」 에서 실행하고, 검색창(Ctrl+K)에 zl 을 붙여 주소로 이동하고, 지도에서 찍은 점 반경 안의 건물(건축물대장) · 필지(지목)를 폴리곤 레이어로 가져옵니다. 지도를 누를 때마다 그 자리 주소를 점 레이어 하나에 쌓고 카카오 로드뷰를 바로 엽니다. 키 없이 처음 10,000건을 체험할 수 있고, 그 뒤에는 좌표랩 유료 이용권이 필요합니다(추가 구매가 필요할 수 있습니다). 주소 · 좌표 글자만 좌표랩 서버(geocoding.anytoolbox.co.kr)로 보내며 서버는 변환 뒤 내용을 저장하지 않습니다.
-version=0.5.0
+description=Korean address geocoding: address → coordinates, coordinates → address, parcels · buildings in radius, per-feature map capture (좌표랩)
+about=행정안전부 도로명주소 자료로 건물 단위 좌표를 찾는 한국 주소 플러그인
+    
+    [기능]
+    • 1. 주소 → 좌표 (지오코딩): 레이어 · 엑셀 · CSV 주소에 좌표 + 매칭결과
+    • 2. 좌표 → 주소 (역지오코딩): 점마다 도로명 · 지번 · 건물명
+    • 3. 사업지 반경 건물 · 필지: 반경 안 건물(건축물대장) · 필지(지목) 폴리곤
+    • 4. 필드별 확대 캡처: 객체마다 확대 · 축척 맞춤 · PNG 저장 (간단 아틀라스)
+    • 좌표랩 패널 [주소 식별]: 지도 클릭 → 주소 · 점 누적 · 카카오 로드뷰
+    • 검색창(Ctrl+K) zl + 주소 · 건물명 → 이동
+    
+    [사용량]
+    • 키 없이 체험 10,000건, 이후 좌표랩 이용권
+    • 로드뷰 · 좌표 · 캡처는 사용량 없음
+    
+    [개인정보]
+    • 주소 · 좌표 글자만 좌표랩 서버(geocoding.anytoolbox.co.kr)로 전송, 변환 후 저장 안 함
+version=0.6.0
 author=REDUCELAB
 email=reducelab@naver.com
 homepage=https://geocoding.anytoolbox.co.kr/help.html#qgis
 tracker=https://github.com/0seok2/REDUCELAB_COORDLAB_QGIS/issues
 repository=https://github.com/0seok2/REDUCELAB_COORDLAB_QGIS
-tags=geocoding,korea,address,reverse geocoding,지오코딩,주소,좌표
+tags=geocoding,korea,address,reverse geocoding,atlas,export,지오코딩,주소,좌표,캡처
 category=Vector
 icon=icon.png
 experimental=False
 hasProcessingProvider=yes
-changelog=0.5.0 찍자마자 점 표시 · 주소는 화면을 멈추지 않고 채움(연달아 찍어도 밀리지 않음), 툴박스와 떨어진 독립 「좌표랩」 패널에 지도에서 주소 보기 · 설정 · 사용량(바꾸면 바로 저장)을 합침, 최신순 · 번호순 정렬, 도구 이름 1. 주소 → 좌표 (지오코딩) · 2. 좌표 → 주소 (역지오코딩) · 3. 사업지 반경 건물 · 필지 · 0.4.0 [지도에서 주소 보기] 결과를 「좌표랩 주소」 패널과 「좌표랩 찍은 곳」 점 레이어 하나에 계속 쌓음(번호 핀 · 복사 · 카카오 로드뷰 · 카카오맵 · 전체 복사), 사라지는 알림 줄 대신 · 0.3.1 반경 결과의 꼬인 도형 자동 보정, 입력 레이어 도형 검사 끔, 「좌표랩」 도구 모음(이름 표시 · 핀 아이콘), 기본 좌표계 4326 · 0.3.0 지도에서 주소 보기(클릭), 좌표 → 주소에 엑셀 · CSV 표의 X · Y 열 · 0.2.0 반경 건물 · 필지 폴리곤, 결과에 X · Y 열, 실행 로그와 도구 모음에 남은 건수
+changelog=0.6.0 4. 필드별 확대 캡처 · 패널 탭(식별 결과 · 설정) · 표 머리글 정렬 · 줄마다 로드뷰 · 「주소 검색」 끄면 사용량 없이 점 · 로드뷰 · 도구 모음 아이콘 하나 · 문구 정리
+    0.5.0 찍자마자 점 표시 · 독립 패널에 설정 · 사용량 · 정렬 · 도구 이름 번호
+    0.4.0 결과를 패널 · 점 레이어 하나에 누적 · 카카오 로드뷰 · 카카오맵
+    0.3.1 반경 결과 도형 자동 보정 · 기본 좌표계 4326
+    0.3.0 지도에서 주소 보기 · 좌표 → 주소에 엑셀 · CSV X · Y 열
+    0.2.0 반경 건물 · 필지 폴리곤 · 결과 X · Y 열 · 잔여 건수 표시

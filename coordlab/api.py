@@ -55,7 +55,7 @@ def _parse(raw, status, failed, errmsg):
         data = {}
     if failed or status >= 400:
         msg = data.get('error') if isinstance(data, dict) else None
-        return data, msg or {429: '사용 한도에 도달했거나 요청이 많습니다', 403: '좌표랩 서버가 요청을 거절했습니다', 503: '좌표랩 서버가 잠시 꺼져 있습니다'}.get(status)             or errmsg or f'HTTP {status}'
+        return data, msg or {429: '사용 한도 초과 · 요청 과다 (429)', 403: '서버 거부 (403)', 503: '서버 점검 중 (503)'}.get(status)             or errmsg or f'HTTP {status}'
     return data, None
 
 
@@ -96,14 +96,19 @@ def call_async(path, body, done):
     rep.finished.connect(fin)
 
 
+def plan_text(r):
+    """/api/license 응답 → 'PRO · 오늘 274 / 1,000' · '체험판 · 274 / 10,000'"""
+    used, lim = int(r.get('used') or 0), int(r.get('limit') or 0)
+    if r.get('key') and r.get('plan') not in (None, 'free'):
+        return f"{str(r.get('plan')).upper()} · 오늘 {used:,} / {lim:,}" + (f" · {r.get('name')}" if r.get('name') else '')
+    return f"{'무료 회원' if r.get('key') else '체험판'} · {used:,} / {lim:,}"
+
+
 def quota():
-    """(한 줄 안내, 남은 건수 · 모르면 None) — 실행 전 · 후 로그와 설정 창에 씀"""
+    """(한 줄, 잔여 건수 · 모르면 None) — 실행 전 · 후 로그"""
     try:
         r = call('/api/license')
     except ApiError as e:
-        return f'사용량을 확인하지 못했습니다: {e}', None
-    used, lim = int(r.get('used') or 0), int(r.get('limit') or 0)
-    left = max(0, lim - used)
-    if r.get('key') and r.get('plan') not in (None, 'free'):
-        return f"{r.get('name') or ''} · {str(r.get('plan')).upper()} · 오늘 {used:,} / {lim:,}건 · 남은 {left:,}건", left
-    return f"{'무료 회원 키' if r.get('key') else '키 없음'} · 체험 {used:,} / {lim:,}건 · 남은 {left:,}건 (이 PC · 이 인터넷 주소 기준 한 번)", left
+        return f'사용량 조회 실패 · {e}', None
+    left = max(0, int(r.get('limit') or 0) - int(r.get('used') or 0))
+    return f'{plan_text(r)} · 잔여 {left:,}', left

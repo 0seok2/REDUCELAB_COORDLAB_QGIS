@@ -112,3 +112,11 @@ def quota():
         return f'사용량 조회 실패 · {e}', None
     left = max(0, int(r.get('limit') or 0) - int(r.get('used') or 0))
     return f'{plan_text(r)} · 잔여 {left:,}', left
+
+
+def download(path, feedback=None):
+    """사이트 파일 그대로 받기 (경계 GeoJSON 등) → bytes"""
+    br = QgsBlockingNetworkRequest()
+    if br.get(QNetworkRequest(QUrl(SITE + path)), True, feedback) != QgsBlockingNetworkRequest.NoError:
+        raise ApiError(f'받기 실패 · {path} · {br.errorMessage()}')
+    return bytes(br.reply().content())

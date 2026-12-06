@@ -103,7 +103,7 @@ class Geocode(Base):
         return 'geocode'
 
     def displayName(self):
-        return '주소 → 좌표'
+        return '1. 주소 → 좌표 (지오코딩)'   # 툴박스는 가나다순 → 번호로 순서 고정
 
     def shortHelpString(self):
         return ('행정안전부 도로명주소 자료로 건물 단위 좌표를 찾습니다.\n\n'
@@ -177,7 +177,7 @@ class Reverse(Base):
         return 'reverse'
 
     def displayName(self):
-        return '좌표 → 주소'
+        return '2. 좌표 → 주소 (역지오코딩)'
 
     def shortHelpString(self):
         return ('점 레이어의 각 점에 그 자리 건물 주소를 붙입니다. 건물이 없으면 필지 지번, 그것도 없으면 정한 거리 안의 가장 가까운 건물.\n\n'
@@ -261,7 +261,7 @@ class Area(Base):
         return 'area'
 
     def displayName(self):
-        return '반경 건물 · 필지'
+        return '3. 사업지 반경 건물 · 필지'
 
     def shortHelpString(self):
         return ('지도에서 점을 찍고 반경(m)을 넣으면, 그 원 안에 걸치는 건물(건축물대장 값 포함) 또는 필지(지목 · 면적)를 폴리곤 레이어로 만듭니다.\n\n'

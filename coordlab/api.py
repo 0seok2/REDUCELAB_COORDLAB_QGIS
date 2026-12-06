@@ -3,9 +3,9 @@
 import json
 import secrets
 
-from qgis.core import QgsBlockingNetworkRequest, QgsSettings
+from qgis.core import QgsBlockingNetworkRequest, QgsNetworkAccessManager, QgsSettings
 from qgis.PyQt.QtCore import QByteArray, QUrl
-from qgis.PyQt.QtNetwork import QNetworkRequest
+from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 
 SITE = 'https://geocoding.anytoolbox.co.kr'
 BATCH = 1000
@@ -37,13 +37,30 @@ class ApiError(Exception):
     pass
 
 
-def call(path, body=None, feedback=None):
+def _req(path):
     req = QNetworkRequest(QUrl(SITE + path))
     req.setRawHeader(b'x-device', device().encode())
     req.setRawHeader(b'x-app', b'qgis')
     key = setting('key').strip()
     if key:
         req.setRawHeader(b'x-api-key', key.encode())
+    return req
+
+
+def _parse(raw, status, failed, errmsg):
+    """(데이터, 오류 글 · 없으면 None)"""
+    try:
+        data = json.loads(raw.decode('utf-8')) if raw else {}
+    except ValueError:
+        data = {}
+    if failed or status >= 400:
+        msg = data.get('error') if isinstance(data, dict) else None
+        return data, msg or {429: '사용 한도에 도달했거나 요청이 많습니다', 403: '좌표랩 서버가 요청을 거절했습니다', 503: '좌표랩 서버가 잠시 꺼져 있습니다'}.get(status)             or errmsg or f'HTTP {status}'
+    return data, None
+
+
+def call(path, body=None, feedback=None):
+    req = _req(path)
     br = QgsBlockingNetworkRequest()
     if body is None:
         err = br.get(req, True, feedback)
@@ -51,19 +68,32 @@ def call(path, body=None, feedback=None):
         req.setHeader(QNetworkRequest.ContentTypeHeader, 'application/json')
         err = br.post(req, QByteArray(json.dumps(body, ensure_ascii=False).encode()), True, feedback)
     rep = br.reply()
-    raw = bytes(rep.content())
-    try:
-        data = json.loads(raw.decode('utf-8')) if raw else {}
-    except ValueError:
-        data = {}
-    status = rep.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0
-    if err != QgsBlockingNetworkRequest.NoError or status >= 400:
-        msg = data.get('error') if isinstance(data, dict) else None
-        if not msg:
-            msg = {429: '사용 한도에 도달했거나 요청이 많습니다', 403: '좌표랩 서버가 요청을 거절했습니다', 503: '좌표랩 서버가 잠시 꺼져 있습니다'}.get(status) \
-                or (br.errorMessage() or f'HTTP {status}')
+    data, msg = _parse(bytes(rep.content()), rep.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0, err != QgsBlockingNetworkRequest.NoError, br.errorMessage())
+    if msg:
         raise ApiError(msg)
     return data
+
+
+_live = set()   # 응답을 기다리는 요청 (지워지지 않게 붙잡아 둠)
+
+
+def call_async(path, body, done):
+    """화면을 멈추지 않는 호출: 끝나면 done(데이터, 오류 글 · 없으면 None)"""
+    req = _req(path)
+    nam = QgsNetworkAccessManager.instance()
+    if body is None:
+        rep = nam.get(req)
+    else:
+        req.setHeader(QNetworkRequest.ContentTypeHeader, 'application/json')
+        rep = nam.post(req, QByteArray(json.dumps(body, ensure_ascii=False).encode()))
+    _live.add(rep)
+
+    def fin():
+        _live.discard(rep)
+        data, msg = _parse(bytes(rep.readAll()), rep.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0, rep.error() != QNetworkReply.NoError, rep.errorString())
+        rep.deleteLater()
+        done(data, msg)
+    rep.finished.connect(fin)
 
 
 def quota():

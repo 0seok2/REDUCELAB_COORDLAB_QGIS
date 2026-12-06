@@ -10,7 +10,7 @@ from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSyste
                        QgsProcessingException, QgsProcessingLayerPostProcessorInterface, QgsProcessingParameterBoolean,
                        QgsProcessingParameterCrs, QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink,
                        QgsProcessingParameterFeatureSource, QgsProcessingParameterField, QgsProcessingParameterNumber,
-                       QgsProcessingParameterPoint, QgsProcessingProvider, QgsRendererCategory, QgsWkbTypes,
+                       QgsProcessingParameterExtent, QgsProcessingParameterPoint, QgsProcessingProvider, QgsRendererCategory, QgsWkbTypes,
                        QgsLineSymbol, QgsMapRendererParallelJob, QgsMapSettings, QgsProcessingParameterDefinition,
                        QgsProcessingParameterFolderDestination, QgsProcessingParameterScale, QgsProject, QgsRectangle, QgsSingleSymbolRenderer,
                        QgsVectorLayer)
@@ -80,6 +80,18 @@ def quota_note(feedback, rows):
     feedback.pushInfo('사용량 · ' + text)
     if left is not None and rows > left:
         feedback.reportError(f'경고 · 잔여 {left:,} < 행 {rows:,} (중간 중단 가능 · 성공 건만 차감)', False)
+
+
+def need_pro(what, feedback=None):
+    """PRO 전용 기능: 키 · 요금제 확인 (아니면 멈춤)"""
+    if not api.setting('key').strip():
+        raise QgsProcessingException(f'{what} · PRO 전용 · 좌표랩 패널 › 설정 탭에 PRO 계정 키 입력 ({api.SITE}/login.html)')
+    try:
+        r = api.call('/api/license', feedback=feedback)
+    except api.ApiError as e:
+        raise QgsProcessingException(f'키 확인 실패 · {e}')
+    if r.get('plan') != 'pro':
+        raise QgsProcessingException(f"{what} · PRO 전용 · 지금 {api.plan_text(r).split(' · ')[0]} · 내 계정에서 PRO 신청 ({api.SITE}/login.html)")
 
 
 class Base(QgsProcessingAlgorithm):
@@ -270,30 +282,48 @@ class Area(Base):
         return 'area'
 
     def displayName(self):
-        return '3. 사업지 반경 건물 · 필지'
+        return '3. 사업지 건물 · 필지 (반경 · 영역)'
 
     def shortHelpString(self):
-        return ('입력: 중심점 (… → 지도에서 선택) + 반경 (최대 3,000m)\n'
-                '출력: 원 안 건물 (건축물대장) 또는 필지 (지목 · 면적) 폴리곤\n'
-                '사용량: 실행 1회 = 분석 1회 · 하루 한도: 키 없음 2 · 무료 회원 10 · basic 50 · pro 200')
+        return ('범위: 셋 중 하나 (여러 개면 폴리곤 > 사각형 > 반경)\n'
+                '  · 중심점 (… → 지도에서 선택) + 반경 (최대 3,000m)\n'
+                '  · 사각형 영역 (▾ → 지도 캔버스에서 그리기) · PRO\n'
+                '  · 폴리곤 레이어 (선택한 객체만 가능) · PRO\n'
+                '출력: 범위에 걸친 건물 (건축물대장) 또는 필지 (지목 · 면적) 폴리곤\n'
+                '한도: 범위 하나 최대 30 km² · 폴리곤이 떨어져 있으면 조각마다 분석 1회\n'
+                '사용량: 분석 1회씩 · 하루 한도: 키 없음 2 · 무료 회원 10 · basic 50 · pro 200')
 
     def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterPoint('CENTER', '중심점'))
-        self.addParameter(QgsProcessingParameterNumber('RADIUS', '반경 (m)', QgsProcessingParameterNumber.Integer, 300, minValue=10, maxValue=3000))
         self.addParameter(QgsProcessingParameterEnum('KIND', '대상', [k[0] for k in self.KINDS], defaultValue=0))
+        self.addParameter(QgsProcessingParameterPoint('CENTER', '중심점', optional=True))
+        self.addParameter(QgsProcessingParameterNumber('RADIUS', '반경 (m)', QgsProcessingParameterNumber.Integer, 300, minValue=10, maxValue=3000))
+        self.addParameter(QgsProcessingParameterExtent('EXTENT', '사각형 영역 (PRO)', optional=True))
+        self.addParameter(QgsProcessingParameterFeatureSource('POLY', '폴리곤 레이어 (PRO)', [QgsProcessing.TypeVectorPolygon], optional=True))
         self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPolygon))
 
     def processAlgorithm(self, params, context, feedback):
-        c = self.parameterAsPoint(params, 'CENTER', context, UTMK)   # 찍은 점을 EPSG:5179(m) 로
-        r = self.parameterAsInt(params, 'RADIUS', context)
         label, path, key = self.KINDS[self.parameterAsEnum(params, 'KIND', context)]
         cols = self.BLD if key == 'buildings' else self.PCL
-        area = [[round(c.x() + r * math.cos(a * math.pi / 32), 1), round(c.y() + r * math.sin(a * math.pi / 32), 1)] for a in range(64)]
-        try:
-            res = api.call(path, {'area': area}, feedback)
-        except api.ApiError as e:
-            raise QgsProcessingException(str(e))
-        items = res.get(key) or []
+        areas = self.areas(params, context, feedback)
+        items, seen, cut = [], set(), False
+        for n, area in enumerate(areas):
+            if feedback.isCanceled():
+                break
+            try:
+                res = api.call(path, {'area': area}, feedback)
+            except api.ApiError as e:
+                if not items:
+                    raise QgsProcessingException(str(e))
+                feedback.reportError(f'중단 · {n + 1}번째 범위 · {e} (앞 범위 결과는 저장)')
+                break
+            cut = cut or bool(res.get('truncated'))
+            for it in res.get(key) or []:   # 범위가 여러 개면 겹친 건물 · 필지는 한 번만
+                k = it.get('sn') or it.get('pnu') or str(it.get('geom'))[:200]
+                if k not in seen:
+                    seen.add(k)
+                    items.append(it)
+            if len(areas) > 1:
+                feedback.setProgress((n + 1) / len(areas) * 100)
         fields = QgsFields()
         for _, n, num in cols:
             fields.append(QgsField(n, QVariant.Double if num else QVariant.String))
@@ -312,9 +342,49 @@ class Area(Base):
             o.setGeometry(g)
             o.setAttributes([number(it.get(k)) if num else str(it.get(k) or '') for k, _, num in cols])
             sink.addFeature(o, QgsFeatureSink.FastInsert)
-        feedback.pushInfo(f'{label} {len(items):,}개' + (' (상한 초과 · 일부만)' if res.get('truncated') else ''))
+        feedback.pushInfo(f'{label} {len(items):,}개 · 범위 {len(areas)}개' + (' (상한 초과 · 일부만)' if cut else ''))
         Style.attach(context, dest, '용도' if key == 'buildings' else '지목')
         return {'OUTPUT': dest, 'COUNT': len(items)}
+
+    def areas(self, params, context, feedback):
+        """범위 → 서버에 보낼 테두리들 ([[x, y], …] EPSG:5179). 폴리곤 > 사각형 > 반경"""
+        src = self.parameterAsSource(params, 'POLY', context)
+        if src or params.get('EXTENT') not in (None, ''):
+            need_pro('영역으로 가져오기 (사각형 · 폴리곤)', feedback)
+            if src:
+                tr = QgsCoordinateTransform(src.sourceCrs(), UTMK, context.transformContext())
+                gs = []
+                for f in src.getFeatures():
+                    g = QgsGeometry(f.geometry())
+                    if not g.isEmpty():
+                        g.transform(tr)
+                        gs.append(g.makeValid() if not g.isGeosValid() else g)
+                if not gs:
+                    raise QgsProcessingException('폴리곤 레이어에 도형 없음')
+                g = QgsGeometry.unaryUnion(gs)   # 붙어 있는 폴리곤은 하나로
+            else:
+                g = QgsGeometry.fromRect(self.parameterAsExtent(params, 'EXTENT', context, UTMK))
+            out = []
+            for part in g.asGeometryCollection() if g.isMultipart() else [g]:
+                if part.type() != QgsWkbTypes.PolygonGeometry or part.isEmpty():
+                    continue
+                tol = 0.5
+                while sum(len(r) for r in part.asPolygon()) > 1500:   # 서버는 꼭짓점 2,000개까지 → 모양 유지하며 줄임
+                    part, tol = part.simplify(tol), tol * 2
+                ring = part.asPolygon()[0]
+                if ring[0] == ring[-1]:
+                    ring = ring[:-1]
+                out.append([[round(p.x(), 1), round(p.y(), 1)] for p in ring])
+            if len(out) > 20:
+                raise QgsProcessingException(f'떨어진 조각 {len(out)}개 · 최대 20개 (조각마다 분석 1회) · 객체를 골라 나눠 실행')
+            if len(out) > 1:
+                feedback.pushInfo(f'떨어진 조각 {len(out)}개 → 분석 {len(out)}회')
+            return out
+        if params.get('CENTER') in (None, ''):
+            raise QgsProcessingException('범위 없음 · 중심점 · 사각형 영역 · 폴리곤 레이어 중 하나')
+        c = self.parameterAsPoint(params, 'CENTER', context, UTMK)   # 찍은 점을 EPSG:5179(m) 로
+        r = self.parameterAsInt(params, 'RADIUS', context)
+        return [[[round(c.x() + r * math.cos(a * math.pi / 32), 1), round(c.y() + r * math.sin(a * math.pi / 32), 1)] for a in range(64)]]
 
 
 class Capture(Base):

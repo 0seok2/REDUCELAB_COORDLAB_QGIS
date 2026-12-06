@@ -4,13 +4,13 @@ import os
 from datetime import datetime
 
 from qgis.core import (NULL, Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsField, QgsGeometry, QgsLocatorFilter,
-                       QgsLocatorResult, QgsMarkerSymbol, QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRectangle, QgsSingleSymbolRenderer,
+                       QgsLocatorResult, QgsMarkerSymbol, QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRasterLayer, QgsRectangle, QgsSingleSymbolRenderer,
                        QgsTextFormat, QgsVectorLayer, QgsVectorLayerSimpleLabeling)
 from qgis.gui import QgsMapToolEmitPoint, QgsProjectionSelectionWidget
 from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon
 from qgis.PyQt.QtWidgets import (QAbstractItemView, QAction, QApplication, QCheckBox, QDockWidget, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                                 QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
+                                 QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
                                  QVBoxLayout, QWidget)
 
 from . import api
@@ -18,6 +18,39 @@ from .algs import Provider
 
 ICON = os.path.join(os.path.dirname(__file__), 'icon.png')
 PIN = os.path.join(os.path.dirname(__file__), 'pick.svg')
+VW = 'https://xdworld.vworld.kr/2d/{}/service/{{z}}/{{x}}/{{y}}.{}'
+BASEMAPS = [('브이월드 기본', [('Base', 'png', 19)]), ('브이월드 위성', [('Satellite', 'jpeg', 19)]),
+            ('브이월드 위성 + 이름', [('Satellite', 'jpeg', 19), ('Hybrid', 'png', 19)]), ('브이월드 회색', [('white', 'png', 18)]),
+            ('브이월드 야간', [('midnight', 'png', 18)]), ('OpenStreetMap', [('https://tile.openstreetmap.org/{z}/{x}/{y}.png', '', 19)])]
+BASE = 'coordlab_base'
+
+
+def in_korea(lat, lon):
+    return 33 <= lat <= 39 and 124 <= lon <= 132
+
+
+def basemap(iface, i):
+    """배경지도 (키 없는 타일): 레이어 맨 아래에 · 이미 깐 좌표랩 배경지도는 바꿔 끼움 · i=None 이면 끄기"""
+    prj, root = QgsProject.instance(), QgsProject.instance().layerTreeRoot()
+    empty = not prj.mapLayers()
+    prj.removeMapLayers([l.id() for l in prj.mapLayers().values() if l.customProperty(BASE)])
+    if i is None:
+        return
+    name, tiles = BASEMAPS[i]
+    for j, (k, ext, zmax) in enumerate(tiles):
+        url = k if k.startswith('http') else VW.format(k, ext)
+        lyr = QgsRasterLayer(f'type=xyz&url={url}&zmin=0&zmax={zmax}', name if j == 0 else name.replace('위성 + 이름', '이름'), 'wms')
+        if not lyr.isValid():
+            return iface.messageBar().pushMessage('좌표랩', f'배경지도 열기 실패 · {name}', Qgis.Warning, 5)
+        lyr.setCustomProperty(BASE, 1)
+        prj.addMapLayer(lyr, False)
+        root.insertLayer(len(root.children()) - j, lyr)   # 맨 아래 (이름 층은 위성 위)
+    if empty:   # 빈 프로젝트면 한국으로
+        tr = QgsCoordinateTransform(QgsCoordinateReferenceSystem('EPSG:4326'), prj.crs(), prj)
+        iface.mapCanvas().setExtent(tr.transformBoundingBox(QgsRectangle(124.5, 33, 131.5, 38.8)))
+        iface.mapCanvas().refresh()
+
+
 VERSION = next((l.split('=', 1)[1].strip() for l in open(os.path.join(os.path.dirname(__file__), 'metadata.txt'), encoding='utf-8') if l.startswith('version=')), '')
 
 
@@ -191,6 +224,19 @@ class Panel(QDockWidget):
         self.lookup.setChecked(api.setting('lookup', 'true') != 'false')
         self.lookup.toggled.connect(lambda on: api.set_setting('lookup', 'true' if on else 'false'))
         h.addWidget(self.lookup)
+        bm = QToolButton()
+        bm.setText('배경지도')
+        bm.setToolTip('키 없이 타일 배경지도 · 레이어 맨 아래에')
+        bm.setPopupMode(QToolButton.InstantPopup)
+        m = QMenu(bm)
+        for i, (name, _) in enumerate(BASEMAPS):
+            m.addAction(name, lambda i=i: basemap(iface, i))
+            if i == len(BASEMAPS) - 2:
+                m.addSeparator()
+        m.addSeparator()
+        m.addAction('배경지도 끄기', lambda: basemap(iface, None))
+        bm.setMenu(m)
+        h.addWidget(bm)
         v.addLayout(h)
         self.tabs = QTabWidget()
         corner = QLabel()
@@ -391,7 +437,10 @@ class Panel(QDockWidget):
             QApplication.clipboard().setText({'도로명 복사': val(f, '도로명주소') or val(f, '지번'), '지번 복사': val(f, '지번'), '좌표 복사': f'{lat:.6f}, {lon:.6f}'}[name])
             self.iface.messageBar().pushMessage('좌표랩', '복사됨', Qgis.Success, 2)
         elif name == '로드뷰':
-            QDesktopServices.openUrl(QUrl(f'https://map.kakao.com/link/roadview/{lat},{lon}'))
+            QDesktopServices.openUrl(QUrl(f'https://map.kakao.com/link/roadview/{lat},{lon}' if in_korea(lat, lon) else
+                                          f'https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat},{lon}'))   # 국외 = 구글 스트리트뷰
+        elif name == '카카오맵' and not in_korea(lat, lon):
+            QDesktopServices.openUrl(QUrl(f'https://www.google.com/maps/search/?api=1&query={lat},{lon}'))
         elif name == '카카오맵':
             nm = ((val(f, '건물명') if val(f, '찾은방식') != '오류' else '') or short(val(f, '도로명주소')) or '좌표랩').replace(',', ' ')
             nm = QUrl.toPercentEncoding(nm).data().decode()

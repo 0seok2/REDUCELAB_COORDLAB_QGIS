@@ -1,35 +1,39 @@
 [general]
 name=좌표랩 (CoordLab)
 qgisMinimumVersion=3.22
-description=Korean address geocoding: address → coordinates, coordinates → address, parcels · buildings in radius, per-feature map capture (좌표랩)
+description=Korean address geocoding: address → coordinates, coordinates → address, parcels · buildings in radius, batch location maps, keyless basemaps (좌표랩)
 about=행정안전부 도로명주소 자료로 건물 단위 좌표를 찾는 한국 주소 플러그인
     
     [기능]
     • 1. 주소 → 좌표 (지오코딩): 레이어 · 엑셀 · CSV 주소에 좌표 + 매칭결과
     • 2. 좌표 → 주소 (역지오코딩): 점마다 도로명 · 지번 · 건물명
     • 3. 사업지 반경 건물 · 필지: 반경 안 건물(건축물대장) · 필지(지목) 폴리곤
-    • 4. 필드별 확대 캡처: 객체마다 확대 · 축척 맞춤 · PNG 저장 (간단 아틀라스)
+    • 4. 위치도 일괄 출력: 기준 필드 순서대로 객체마다 확대 · 축척 맞춤 · PNG (간단 아틀라스)
     • 좌표랩 패널 [주소 식별]: 지도 클릭 → 주소 · 점 누적 · 카카오 로드뷰
     • 검색창(Ctrl+K) zl + 주소 · 건물명 → 이동
+    • 배경지도: 브이월드 기본 · 위성 · 회색 · 야간 · OSM (키 없이)
+    • 국외 점은 구글 스트리트뷰로
     
     [사용량]
     • 키 없이 체험 10,000건, 이후 좌표랩 이용권
-    • 로드뷰 · 좌표 · 캡처는 사용량 없음
+    • 로드뷰 · 좌표 · 배경지도는 사용량 없음
+    • 위치도 출력은 API 키 필요 (무료 회원 가능 · 사용량 차감 없음)
     
     [개인정보]
     • 주소 · 좌표 글자만 좌표랩 서버(geocoding.anytoolbox.co.kr)로 전송, 변환 후 저장 안 함
-version=0.6.0
+version=0.7.0
 author=REDUCELAB
 email=reducelab@naver.com
 homepage=https://geocoding.anytoolbox.co.kr/help.html#qgis
 tracker=https://github.com/0seok2/REDUCELAB_COORDLAB_QGIS/issues
 repository=https://github.com/0seok2/REDUCELAB_COORDLAB_QGIS
-tags=geocoding,korea,address,reverse geocoding,atlas,export,지오코딩,주소,좌표,캡처
+tags=geocoding,korea,address,reverse geocoding,atlas,export,basemap,vworld,지오코딩,주소,좌표,캡처
 category=Vector
 icon=icon.png
 experimental=False
 hasProcessingProvider=yes
-changelog=0.6.0 4. 필드별 확대 캡처 · 패널 탭(식별 결과 · 설정) · 표 머리글 정렬 · 줄마다 로드뷰 · 「주소 검색」 끄면 사용량 없이 점 · 로드뷰 · 도구 모음 아이콘 하나 · 문구 정리
+changelog=0.7.0 4. 위치도 일괄 출력(기준 필드 순서 · 대상 밖 비우기 · 대상 객체만 · 기본 폴더 다운로드 · 병렬 렌더 · 뒤에서 저장 · API 키 필요) · 패널 [배경지도] · 국외 구글 스트리트뷰
+    0.6.0 4. 필드별 확대 캡처 · 패널 탭(식별 결과 · 설정) · 표 머리글 정렬 · 줄마다 로드뷰 · 「주소 검색」 끄면 사용량 없이 점 · 로드뷰 · 도구 모음 아이콘 하나 · 문구 정리
     0.5.0 찍자마자 점 표시 · 독립 패널에 설정 · 사용량 · 정렬 · 도구 이름 번호
     0.4.0 결과를 패널 · 점 레이어 하나에 누적 · 카카오 로드뷰 · 카카오맵
     0.3.1 반경 결과 도형 자동 보정 · 기본 좌표계 4326

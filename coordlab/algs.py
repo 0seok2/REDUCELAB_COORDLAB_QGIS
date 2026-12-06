@@ -1,7 +1,8 @@
-"""프로세싱 툴박스 「좌표랩」: 주소 → 좌표 · 좌표 → 주소 · 반경 건물 · 필지 · 필드별 확대 캡처"""
+"""프로세싱 툴박스 「좌표랩」: 주소 → 좌표 · 좌표 → 주소 · 반경 건물 · 필지 · 위치도 일괄 출력"""
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsFeatureRequest, QgsFeatureSink,
@@ -10,11 +11,11 @@ from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSyste
                        QgsProcessingParameterCrs, QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink,
                        QgsProcessingParameterFeatureSource, QgsProcessingParameterField, QgsProcessingParameterNumber,
                        QgsProcessingParameterPoint, QgsProcessingProvider, QgsRendererCategory, QgsWkbTypes,
-                       QgsLineSymbol, QgsMapRendererCustomPainterJob, QgsMapSettings, QgsProcessingParameterDefinition,
+                       QgsLineSymbol, QgsMapRendererParallelJob, QgsMapSettings, QgsProcessingParameterDefinition,
                        QgsProcessingParameterFolderDestination, QgsProcessingParameterScale, QgsProject, QgsRectangle, QgsSingleSymbolRenderer,
                        QgsVectorLayer)
-from qgis.PyQt.QtCore import QPointF, QRectF, QSize, Qt, QVariant
-from qgis.PyQt.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPolygonF
+from qgis.PyQt.QtCore import QEventLoop, QPointF, QRectF, QSize, QStandardPaths, Qt, QUrl, QVariant
+from qgis.PyQt.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QPainter, QPen, QPolygonF
 
 from . import api
 
@@ -321,48 +322,63 @@ class Capture(Base):
     STD = [100, 200, 250, 500, 1000, 1200, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000]
     PAPER = [('A4 가로', 297, 210), ('A4 세로', 210, 297), ('A3 가로', 420, 297), ('A3 세로', 297, 420)]
     NOW = '(현재 지도 화면)'
-    MARKS = [('TITLE', '① 제목 (필드값)', True), ('OUTLINE', '② 대상 테두리', True), ('NORTH', '③ 방위표', True),
-             ('SCALEBAR', '④ 축척 막대 · 축척', True), ('FOOTER', '⑤ 좌표계 · 날짜', True), ('DIM', '⑥ 나머지 흐리게', False),
+    AROUND = [('그대로', 0), ('흐리게', 140), ('비우기 (대상 밖 배경색)', 255)]   # 대상 밖 덮개 불투명도
+    MARKS = [('TITLE', '① 제목 (기준 필드 값)', True), ('OUTLINE', '② 대상 테두리', True), ('NORTH', '③ 방위표', True),
+             ('SCALEBAR', '④ 축척 막대 · 축척', True), ('FOOTER', '⑤ 좌표계 · 날짜', True),
              ('PGW', '좌표 파일 (.pgw · .prj) 함께 저장', True)]
+    DL = os.path.join(QStandardPaths.writableLocation(QStandardPaths.DownloadLocation) or os.path.expanduser('~'), 'coordlab capture')
 
     def name(self):
         return 'capture'
 
     def displayName(self):
-        return '4. 필드별 확대 캡처'
+        return '4. 위치도 일괄 출력'
 
     def shortHelpString(self):
         return ('입력: 레이어 (선택한 객체만 가능)\n'
-                '동작: 객체마다 확대 → 축척 맞춤 → PNG 저장\n'
-                '출력: {필드값}.png (필드 비우면 레이어명_001) + .pgw\n'
-                '스타일: 지금 지도에 켜진 레이어 · 스타일 그대로 (고급 › 지도 테마)\n'
-                '축척: 비우면 자동 (객체에 맞춘 뒤 표준 축척으로 올림) · 지정하면 고정\n'
-                '기본값: A4 가로 · 300 dpi · 여백 10% (고급)\n'
-                '사용량: 없음 (키 불필요)')
+                '기준 필드: 값 순서(가나다 · 숫자)대로 출력 · 파일명 · 제목 (비우면 객체 순서 · 번호)\n'
+                '동작: 객체마다 확대 → 축척 맞춤 → PNG\n'
+                '출력: {기준값}.png + .pgw (폴더 기본: 다운로드\\coordlab capture)\n'
+                '스타일: 지금 지도 그대로 (고급 › 지도 테마)\n'
+                '축척: 비우면 자동 (표준 축척으로 올림) · 지정하면 고정\n'
+                '고급: 대상 밖 흐리게 · 비우기 · 대상 객체만 · 용지 · dpi · 여백\n'
+                '조건: API 키 필요 (무료 회원 가능) · 사용량 차감 없음')
 
     def flags(self):
         return super().flags() | QgsProcessingAlgorithm.FlagNoThreading   # 지도 레이어를 그리므로 화면 스레드에서
 
     def initAlgorithm(self, config=None):
         self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어', [QgsProcessing.TypeVectorAnyGeometry]))
+        self.addParameter(QgsProcessingParameterField('NAME', '기준 필드 (순서 · 파일명 · 제목)', parentLayerParameterName='INPUT', optional=True))
         self.addParameter(QgsProcessingParameterScale('SCALE', '축척 (비우면 자동)', optional=True))
-        self.addParameter(QgsProcessingParameterFolderDestination('FOLDER', '저장 폴더'))
+        self.addParameter(QgsProcessingParameterFolderDestination('FOLDER', '저장 폴더', defaultValue=self.DL, optional=True))
         themes = [self.NOW] + QgsProject.instance().mapThemeCollection().mapThemes()
-        adv = [QgsProcessingParameterField('NAME', '파일명 · 제목 필드 (비우면 번호)', parentLayerParameterName='INPUT', optional=True),
-               QgsProcessingParameterEnum('THEME', '지도 테마', themes, defaultValue=self.NOW, usesStaticStrings=True),
+        adv = [QgsProcessingParameterEnum('THEME', '지도 테마', themes, defaultValue=self.NOW, usesStaticStrings=True),
                QgsProcessingParameterEnum('PAPER', '용지', [p[0] for p in self.PAPER], defaultValue=0),
                QgsProcessingParameterNumber('DPI', '해상도 (dpi)', QgsProcessingParameterNumber.Integer, 300, minValue=72, maxValue=600),
-               QgsProcessingParameterNumber('MARGIN', '여백 (%)', QgsProcessingParameterNumber.Integer, 10, minValue=0, maxValue=200)]
+               QgsProcessingParameterNumber('MARGIN', '여백 (%)', QgsProcessingParameterNumber.Integer, 10, minValue=0, maxValue=200),
+               QgsProcessingParameterEnum('AROUND', '대상 밖', [a[0] for a in self.AROUND], defaultValue=0),
+               QgsProcessingParameterBoolean('ONLY', '대상 객체만 (같은 레이어 다른 객체 숨김)', defaultValue=False)]
         adv += [QgsProcessingParameterBoolean(k, label, defaultValue=d) for k, label, d in self.MARKS]
         for p in adv:
             p.setFlags(p.flags() | QgsProcessingParameterDefinition.FlagAdvanced)
             self.addParameter(p)
 
     def processAlgorithm(self, params, context, feedback):
+        if not api.setting('key').strip():
+            raise QgsProcessingException(f'API 키 필요 · 좌표랩 패널 › 설정 탭에 키 입력 (무료 회원 가능 · {api.SITE}/login.html?join)')
+        try:
+            lic = api.call('/api/license', feedback=feedback)
+        except api.ApiError as e:
+            raise QgsProcessingException(f'키 확인 실패 · {e}')
+        if not lic.get('key'):
+            raise QgsProcessingException('API 키 확인 안 됨 · 좌표랩 패널 › 설정 탭에서 키 확인')
         src = self.parameterAsSource(params, 'INPUT', context)
         lyr = self.parameterAsVectorLayer(params, 'INPUT', context)
         fixed = self.parameterAsDouble(params, 'SCALE', context) if params.get('SCALE') not in (None, '') else 0
-        folder = self.parameterAsString(params, 'FOLDER', context)
+        raw = params.get('FOLDER')
+        raw = raw.sink.staticValue() if hasattr(raw, 'sink') else raw
+        folder = self.DL if raw in (None, '', 'TEMPORARY_OUTPUT') else self.parameterAsString(params, 'FOLDER', context)
         os.makedirs(folder, exist_ok=True)
         name_f = self.parameterAsString(params, 'NAME', context)
         theme = self.parameterAsEnumString(params, 'THEME', context)
@@ -370,6 +386,8 @@ class Capture(Base):
         dpi = self.parameterAsInt(params, 'DPI', context)
         margin = self.parameterAsInt(params, 'MARGIN', context) / 100
         on = {k: self.parameterAsBool(params, k, context) for k, _, _ in self.MARKS}
+        alpha = self.AROUND[self.parameterAsEnum(params, 'AROUND', context)][1]
+        only = self.parameterAsBool(params, 'ONLY', context)
         prj = QgsProject.instance()
         crs = prj.crs()
         mtc = prj.mapThemeCollection()
@@ -393,6 +411,13 @@ class Capture(Base):
         tr = QgsCoordinateTransform(src.sourceCrs(), crs, context.transformContext())
         base = re.sub(r'[\\/:*?"<>|]', '_', lyr.name() if lyr else 'capture')
         feats = list(src.getFeatures())
+        text = lambda f: str(f[name_f]).strip() if name_f and f[name_f] not in (None, '') and str(f[name_f]) != 'NULL' else ''
+        if name_f:   # 기준 필드 값 순서 (숫자는 숫자대로: 2 < 10, 빈 값은 맨 뒤)
+            feats.sort(key=lambda f: (text(f) == '', [(0, int(s), '') if s.isdigit() else (1, 0, s) for s in re.split(r'(\d+)', text(f))]))
+        solo = self.solo(lyr) if only and lyr and lyr in layers else None
+        if solo:
+            layers = [solo if x == lyr else x for x in layers]
+        pool, jobs = ThreadPoolExecutor(2), []   # PNG 저장은 뒤에서 · 다음 그림을 바로 그림
         used, n = set(), 0
         for i, f in enumerate(feats):
             if feedback.isCanceled():
@@ -400,27 +425,33 @@ class Capture(Base):
             g = QgsGeometry(f.geometry())
             if g.isEmpty():
                 continue
+            if solo:
+                solo.dataProvider().truncate()
+                solo.dataProvider().addFeatures([f])
             g.transform(tr)
-            title = str(f[name_f]).strip() if name_f and f[name_f] not in (None, '') and str(f[name_f]) != 'NULL' else ''
+            title = text(f)
             fn = re.sub(r'[\\/:*?"<>|\s]+', ' ', title).strip() or f'{base}_{i + 1:03d}'
             k, j = fn, 2
             while k.lower() in used:   # 같은 이름 → _2, _3
                 k, j = f'{fn}_{j}', j + 1
             used.add(k.lower())
             scale = self.frame(ms, g.boundingBox(), fixed, margin)
-            img = QImage(size, QImage.Format_ARGB32)
+            extra = ([self.mask(ms.visibleExtent(), g, crs, ms.backgroundColor(), alpha)] if alpha else []) + ([self.outline(g, crs)] if on['OUTLINE'] else [])
+            ms.setLayers(extra[::-1] + layers)
+            job = QgsMapRendererParallelJob(ms)   # 레이어마다 따로 그려 합침 (한 줄로 그리던 것보다 빠름)
+            loop = QEventLoop()
+            job.finished.connect(loop.quit)
+            job.start()
+            if job.isActive():
+                loop.exec_()
+            img = job.renderedImage().convertToFormat(QImage.Format_RGB32)
             img.setDotsPerMeterX(round(dpi / 0.0254))
             img.setDotsPerMeterY(round(dpi / 0.0254))
-            img.fill(ms.backgroundColor())
-            extra = ([self.mask(ms.visibleExtent(), g, crs)] if on['DIM'] else []) + ([self.outline(g, crs)] if on['OUTLINE'] else [])
-            ms.setLayers(extra[::-1] + layers)
             p = QPainter(img)
-            QgsMapRendererCustomPainterJob(ms, p).renderSynchronously()
             self.marks(p, size, dpi, scale, on, title, crs)
             p.end()
             path = os.path.join(folder, k + '.png')
-            if not img.save(path, 'PNG'):
-                raise QgsProcessingException(f'저장 실패 · {path}')
+            jobs.append((path, pool.submit(img.save, path, 'PNG', 75)))   # 75 = 압축 약하게 (빠름 · 파일 조금 큼)
             if on['PGW']:
                 e, u = ms.visibleExtent(), ms.mapUnitsPerPixel()
                 with open(os.path.join(folder, k + '.pgw'), 'w') as w:
@@ -430,7 +461,13 @@ class Capture(Base):
             n += 1
             feedback.setProgress((i + 1) / len(feats) * 100)
             feedback.pushInfo(f'{i + 1} / {len(feats)} · {k}.png · 1:{scale:,}')
+        pool.shutdown(wait=True)
+        bad = [p for p, j in jobs if not j.result()]
+        if bad:
+            raise QgsProcessingException(f'저장 실패 {len(bad)}장 · {bad[0]}')
         feedback.pushInfo(f'완료 · {n}장 · {folder}')
+        if n:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
         return {'FOLDER': folder, 'COUNT': n}
 
     def frame(self, ms, box, fixed, margin):
@@ -466,14 +503,29 @@ class Capture(Base):
         return lyr
 
     @staticmethod
-    def mask(ext, g, crs):
+    def solo(lyr):
+        """「대상 객체만」: 같은 스타일 · 라벨의 임시 레이어 (객체마다 그 하나만 담아 원래 레이어 대신 그림)"""
+        m = QgsVectorLayer(QgsWkbTypes.displayString(lyr.wkbType()), lyr.name(), 'memory')
+        m.setCrs(lyr.crs())
+        m.dataProvider().addAttributes(lyr.fields().toList())
+        m.updateFields()
+        m.setRenderer(lyr.renderer().clone())
+        if lyr.labeling():
+            m.setLabeling(lyr.labeling().clone())
+        m.setLabelsEnabled(lyr.labelsEnabled())
+        m.setOpacity(lyr.opacity())
+        return m
+
+    @staticmethod
+    def mask(ext, g, crs, color, alpha):
         lyr = QgsVectorLayer('Polygon?crs=' + crs.authid(), 'mask', 'memory')
         big = QgsRectangle(ext)
         big.grow(max(ext.width(), ext.height()))
         ft = QgsFeature()
         ft.setGeometry(QgsGeometry.fromRect(big).difference(g) if g.type() == QgsWkbTypes.PolygonGeometry else QgsGeometry.fromRect(big).difference(g.buffer(ext.width() / 40, 8)))
         lyr.dataProvider().addFeatures([ft])
-        lyr.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({'color': '255,255,255,140', 'outline_style': 'no'})))
+        c = f'{color.red()},{color.green()},{color.blue()},{alpha}'
+        lyr.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({'color': c, 'outline_style': 'no'})))
         return lyr
 
     @staticmethod

@@ -14,7 +14,7 @@ from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSyste
                        QgsLineSymbol, QgsMapRendererParallelJob, QgsMapSettings, QgsProcessingParameterDefinition,
                        QgsProcessingParameterFolderDestination, QgsProcessingParameterScale, QgsProject, QgsRectangle, QgsSingleSymbolRenderer,
                        QgsVectorLayer)
-from qgis.PyQt.QtCore import QEventLoop, QPointF, QRectF, QSize, QStandardPaths, Qt, QUrl, QVariant
+from qgis.PyQt.QtCore import QEventLoop, QPointF, QRectF, QSize, Qt, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QPainter, QPen, QPolygonF
 
 from . import api
@@ -268,7 +268,6 @@ class Capture(Base):
     MARKS = [('TITLE', '① 제목 (기준 필드 값)', True), ('OUTLINE', '② 대상 테두리', True), ('NORTH', '③ 방위표', True),
              ('SCALEBAR', '④ 축척 막대 · 축척', True), ('FOOTER', '⑤ 좌표계 · 날짜', True),
              ('PGW', '좌표 파일 (.pgw · .prj) 함께 저장', True)]
-    DL = os.path.join(QStandardPaths.writableLocation(QStandardPaths.DownloadLocation) or os.path.expanduser('~'), 'coordlab capture')
 
     def name(self):
         return 'capture'
@@ -293,7 +292,7 @@ class Capture(Base):
         self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어', [QgsProcessing.TypeVectorAnyGeometry]))
         self.addParameter(QgsProcessingParameterField('NAME', '기준 필드 (순서 · 파일명 · 제목)', parentLayerParameterName='INPUT', optional=True))
         self.addParameter(QgsProcessingParameterScale('SCALE', '축척 (비우면 자동)', optional=True))
-        self.addParameter(QgsProcessingParameterFolderDestination('FOLDER', '저장 폴더', defaultValue=self.DL, optional=True))
+        self.addParameter(QgsProcessingParameterFolderDestination('FOLDER', '저장 폴더', defaultValue=api.folder(), optional=True))
         themes = [self.NOW] + QgsProject.instance().mapThemeCollection().mapThemes()
         adv = [QgsProcessingParameterEnum('THEME', '지도 테마', themes, defaultValue=self.NOW, usesStaticStrings=True),
                QgsProcessingParameterEnum('PAPER', '용지', [p[0] for p in self.PAPER], defaultValue=0),
@@ -320,7 +319,7 @@ class Capture(Base):
         fixed = self.parameterAsDouble(params, 'SCALE', context) if params.get('SCALE') not in (None, '') else 0
         raw = params.get('FOLDER')
         raw = raw.sink.staticValue() if hasattr(raw, 'sink') else raw
-        folder = self.DL if raw in (None, '', 'TEMPORARY_OUTPUT') else self.parameterAsString(params, 'FOLDER', context)
+        folder = api.folder() if raw in (None, '', 'TEMPORARY_OUTPUT') else self.parameterAsString(params, 'FOLDER', context)
         os.makedirs(folder, exist_ok=True)
         name_f = self.parameterAsString(params, 'NAME', context)
         theme = self.parameterAsEnumString(params, 'THEME', context)

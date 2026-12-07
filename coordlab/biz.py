@@ -3,14 +3,14 @@ import math
 import os
 from datetime import datetime
 
-from qgis.core import (NULL, Qgis, QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDistanceArea, QgsFeature,
+from qgis.core import (NULL, Qgis, QgsApplication, QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDistanceArea, QgsFeature,
                        QgsField, QgsFillSymbol, QgsGeometry, QgsPointXY, QgsProject, QgsRectangle, QgsRendererCategory, QgsSingleSymbolRenderer,
-                       QgsVectorLayer, QgsWkbTypes)
+                       QgsTask, QgsVectorLayer, QgsWkbTypes)
 from qgis.gui import QgsMapTool, QgsRubberBand
-from qgis.PyQt.QtCore import QStandardPaths, Qt, QUrl, QVariant
+from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor, QDesktopServices
-from qgis.PyQt.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSpinBox, QVBoxLayout,
-                                 QWidget)
+from qgis.PyQt.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QSpinBox,
+                                 QVBoxLayout, QWidget)
 
 from . import api, xlsx
 
@@ -29,7 +29,7 @@ LAND = [('use', '용도지역', 0, '용도지역'), ('zones', '지역지구', 0,
 LAND_GROUPS = list(dict.fromkeys(c[3] for c in LAND))
 BLD_GROUPS = list(dict.fromkeys(c[3] for c in BLD if c[3]))
 MODES = [('반경', '지도에서 중심 찍기'), ('사각형', '사각형 그리기'), ('다각형', '다각형 그리기'), ('선택 객체', '선택 객체로 분석')]
-HINTS = ['지도를 한 번 누르면 그 자리 중심 반경으로 분석', '누른 채 끌어서 사각형 · 놓으면 분석', '클릭으로 꼭짓점 · 더블클릭(또는 오른쪽 클릭)으로 닫기 · Backspace 한 점 취소 · Esc 취소',
+HINTS = ['지도를 한 번 누르면 그 자리 중심 반경으로 분석', '누른 채 끌어서 사각형 · 놓으면 분석', '클릭으로 꼭짓점 · 더블클릭(또는 오른쪽 클릭)으로 닫기 · Backspace 한 점 취소 · Esc 취소(도구 끔)',
          '지금 레이어에서 고른 폴리곤 객체 (여러 개면 합쳐서)']
 TARGETS = [('건물 + 필지', ('buildings', 'parcels')), ('건물', ('buildings',)), ('필지', ('parcels',))]
 PATH = {'buildings': '/api/buildings', 'parcels': '/api/parcels'}
@@ -37,8 +37,15 @@ PAL = ['#2f6bff', '#16a34a', '#d97706', '#7c3aed', '#0891b2', '#dc2626', '#65a30
 
 
 def excluded():
-    """설정 탭 「사업지 내보내기 · 제외 항목」: {'L:지역지구', 'B:세대 · 주차', …}"""
-    return set(filter(None, api.setting('excl', '').split('|')))
+    """설정 탭 스위치 「필지에 토지 정보 붙이기」 · 「건물에 건축물대장 붙이기」를 끄면 그 칸 전부 뺌 → {'L:용도지역', 'B:세대 · 주차', …}"""
+    out = {'L:' + g for g in LAND_GROUPS} if api.setting('bizland', 'true') == 'false' else set()
+    return out | ({'B:' + g for g in BLD_GROUPS} if api.setting('bizbld', 'true') == 'false' else set())
+
+
+def release(iface, tool):
+    """좌표랩 지도 도구가 켜져 있으면 끄고 이동(손) 도구로 → 십자 커서가 남지 않게"""
+    if tool is not None and iface.mapCanvas().mapTool() is tool:
+        iface.actionPan().trigger()
 
 
 def columns(kind):
@@ -97,20 +104,39 @@ def fetch(kinds, rs):
     return got, cut
 
 
-def land(pnus):
-    """PNU 들 → ({pnu: 토지 정보}, 안내 글 · 한도를 넘으면 받은 데까지만)"""
-    out, note = {}, ''
-    pnus = list(dict.fromkeys(p for p in pnus if p))
-    for s in range(0, len(pnus), 500):
+class Job(QgsTask):
+    """사업지 분석을 QGIS 뒤에서 (화면이 멈추지 않게): 건물 · 필지 → 토지 정보 100필지씩 (취소 가능 · 한도를 넘으면 받은 데까지만)"""
+
+    def __init__(self, kinds, rs, want_land, done):
+        super().__init__('좌표랩 사업지 분석', QgsTask.CanCancel)
+        self.kinds, self.rs, self.want, self.done = kinds, rs, want_land, done
+        self.got, self.cut, self.lands, self.note, self.err, self.stage = None, False, {}, '', '', '건물 · 필지 받는 중'
+
+    def run(self):
         try:
-            res = api.call('/api/land', {'pnus': pnus[s:s + 500]})
+            self.got, self.cut = fetch(self.kinds, self.rs)
         except api.ApiError as e:
-            note = f'토지 정보 {len(out):,} / {len(pnus):,}필지만 · {e}'
-            break
-        for r in res.get('results') or []:
-            if r and not r.get('error'):
-                out[r['pnu']] = r
-    return out, note
+            self.err = str(e)
+            return False
+        pnus = list(dict.fromkeys(it.get('pnu') for k in self.kinds for it in self.got[k] if it.get('pnu'))) if self.want else []
+        for s in range(0, len(pnus), 100):
+            if self.isCanceled():
+                self.note = f'토지 정보 {len(self.lands):,} / {len(pnus):,}필지에서 취소'
+                break
+            self.stage = f'토지 정보 {s:,} / {len(pnus):,}필지 받는 중'
+            self.setProgress(10 + 90 * s / len(pnus))
+            try:
+                res = api.call('/api/land', {'pnus': pnus[s:s + 100]})
+            except api.ApiError as e:
+                self.note = f'토지 정보 {len(self.lands):,} / {len(pnus):,}필지만 · {e}'
+                break
+            for r in res.get('results') or []:
+                if r and not r.get('error'):
+                    self.lands[r['pnu']] = r
+        return True
+
+    def finished(self, ok):
+        self.done(self, ok)
 
 
 def layer(kind, items, lands, name):
@@ -194,9 +220,9 @@ def save_xlsx(path, layers, lands):
 class Draw(QgsMapTool):
     """반경: 클릭 · 사각형: 누른 채 끌기 · 다각형: 클릭 꼭짓점 · 더블클릭 / 오른쪽 클릭 닫기 · Backspace 한 점 취소 · Esc 취소"""
 
-    def __init__(self, canvas, mode, done, say):
+    def __init__(self, canvas, mode, done, say, release):
         super().__init__(canvas)
-        self.mode, self.done, self.say = mode, done, say
+        self.mode, self.done, self.say, self.release = mode, done, say, release
         self.pts, self.start, self.closed = [], None, False
         self.rb = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
         self.rb.setColor(QColor(109, 40, 217, 40))
@@ -246,10 +272,11 @@ class Draw(QgsMapTool):
             self.close()
 
     def keyPressEvent(self, e):
-        if e.key() == Qt.Key_Escape:
+        if e.key() == Qt.Key_Escape:   # 그리던 것 지우고 도구도 끔 (손 커서로)
             self.pts, self.start = [], None
             self.rb.reset(QgsWkbTypes.PolygonGeometry)
             self.say('')
+            self.release()
         elif e.key() == Qt.Key_Backspace and self.pts:
             self.pts.pop()
             self.show(QgsGeometry.fromPolygonXY([self.pts]) if len(self.pts) > 2 else QgsGeometry())
@@ -262,6 +289,8 @@ class Draw(QgsMapTool):
     def finish(self, g):
         self.pts, self.start = [], None
         self.rb.reset(QgsWkbTypes.PolygonGeometry)
+        self.say('')
+        self.release()   # 다 그리면 손 커서로
         self.done(g)
 
     def deactivate(self):
@@ -269,31 +298,37 @@ class Draw(QgsMapTool):
         super().deactivate()
 
 
-def seg(names, key, default=0):
-    """한 줄 버튼 묶음 (하나만 눌림) · 고른 번호는 설정에 저장"""
-    row, grp = QHBoxLayout(), QButtonGroup()
-    row.setSpacing(4)
+def seg(names, key=None, default=0):
+    """분절 버튼 (회색 판 안에서 하나만 흰색) → (판, 버튼 묶음) · key 가 있으면 고른 번호를 설정에 저장"""
+    box, grp = QFrame(), QButtonGroup()
+    box.setObjectName('seg')
+    row = QHBoxLayout(box)
+    row.setContentsMargins(3, 3, 3, 3)
+    row.setSpacing(2)
     for i, n in enumerate(names):
         b = QPushButton(n)
         b.setCheckable(True)
-        b.setChecked(i == int(api.setting(key, default)))
+        b.setChecked(i == (int(api.setting(key, default)) if key else default))
         grp.addButton(b, i)
         row.addWidget(b)
-    grp.buttonClicked.connect(lambda *_: api.set_setting(key, grp.checkedId()))
-    return row, grp
+    box.grp = grp   # 버튼 묶음이 지워지지 않게
+    if key:
+        grp.buttonClicked.connect(lambda *_: api.set_setting(key, grp.checkedId()))
+    return box, grp
 
 
 class BizTab(QWidget):
     def __init__(self, iface, logged_in):
         super().__init__()
         self.iface, self.logged_in = iface, logged_in
-        self.tool, self.res, self.n = None, None, 0
+        self.tool, self.res, self.job, self.n = None, None, None, 0
+        self.after = lambda: None   # 분석이 끝나면 (패널이 사용량을 다시 물음)
         v = QVBoxLayout(self)
         v.setContentsMargins(4, 6, 4, 4)
         v.addWidget(self.lbl('범위'))
         row, self.mode = seg([m[0] for m in MODES], 'bizmode')
         self.mode.buttonClicked.connect(lambda *_: self.sync())
-        v.addLayout(row)
+        v.addWidget(row)
         h = QHBoxLayout()
         self.radius = QSpinBox()
         self.radius.setRange(10, 3000)
@@ -311,7 +346,34 @@ class BizTab(QWidget):
         v.addWidget(self.hint)
         v.addWidget(self.lbl('대상'))
         row, self.target = seg([t[0] for t in TARGETS], 'biztarget')
-        v.addLayout(row)
+        v.addWidget(row)
+        self.go = QPushButton()
+        self.go.setObjectName('primary')
+        self.go.clicked.connect(self.start)
+        v.addWidget(self.go)
+        self.prog = QFrame()   # 분석 중: 단계 · 막대 · [취소]
+        self.prog.setObjectName('cardf')
+        pv = QVBoxLayout(self.prog)
+        h = QHBoxLayout()
+        self.stage = QLabel()
+        self.stage.setWordWrap(True)
+        h.addWidget(self.stage, 1)
+        b = QPushButton('취소')
+        b.clicked.connect(lambda: self.job and self.job.cancel())
+        h.addWidget(b)
+        pv.addLayout(h)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setMaximumHeight(6)
+        pv.addWidget(self.bar)
+        tip = QLabel('그동안 지도를 움직이고 다른 작업을 해도 됩니다')
+        tip.setObjectName('hint')
+        pv.addWidget(tip)
+        self.prog.hide()
+        v.addWidget(self.prog)
+        self.timer = QTimer(self)
+        self.timer.setInterval(300)
+        self.timer.timeout.connect(lambda: self.job and (self.stage.setText(self.job.stage), self.bar.setValue(int(self.job.progress()))))
         self.card = QLabel()
         self.card.setObjectName('card')
         self.card.setWordWrap(True)
@@ -325,15 +387,11 @@ class BizTab(QWidget):
             h.addWidget(b)
             self.btns.append(b)
         v.addLayout(h)
-        note = QLabel('내보낼 때 필지엔 토지 정보, 건물엔 건축물대장 + 그 필지 토지 정보를 붙임 (설정 탭 「제외 항목」은 빼고)')
+        note = QLabel('내보낼 때 필지엔 토지 정보, 건물엔 건축물대장 + 그 필지 토지 정보를 붙임 (설정 탭에서 끌 수 있음)')
         note.setObjectName('hint')
         note.setWordWrap(True)
         v.addWidget(note)
         v.addStretch(1)
-        self.go = QPushButton()
-        self.go.setObjectName('primary')
-        self.go.clicked.connect(self.start)
-        v.addWidget(self.go)
         self.show_res()
         self.sync()
 
@@ -354,6 +412,8 @@ class BizTab(QWidget):
         self.iface.messageBar().pushMessage('좌표랩', t, level, 6)
 
     def start(self):
+        if self.job:
+            return self.msg('분석 중 · 끝나거나 [취소]한 뒤에 다시', Qgis.Info)
         m = self.mode.checkedId()
         if m and not self.logged_in():
             return self.msg('사각형 · 다각형 · 선택 객체는 로그인(무료 회원) 필요 · 설정 탭에 API 키 입력 · 반경은 누구나')
@@ -365,7 +425,7 @@ class BizTab(QWidget):
             g = QgsGeometry.unaryUnion([f.geometry() for f in lyr.selectedFeatures()])
             return self.run(g, lyr.crs())
         self.tool = Draw(canvas, m, lambda g: self.run(g, canvas.mapSettings().destinationCrs()),
-                         lambda t: self.iface.statusBarIface().showMessage(f'좌표랩 · {t}' if t else ''))
+                         lambda t: self.iface.statusBarIface().showMessage(f'좌표랩 · {t}' if t else ''), lambda: release(self.iface, self.tool))
         canvas.setMapTool(self.tool)
         self.msg(HINTS[m], Qgis.Info)
 
@@ -378,21 +438,36 @@ class BizTab(QWidget):
         elif not g.isGeosValid():
             g = g.makeValid()
         kinds = TARGETS[self.target.checkedId()][1]
-        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            got, cut = fetch(kinds, rings(g))   # ponytail: 화면이 몇 초 멈춤 (보통 1~3초) · 길어지면 QgsTask 로
-            lands, note = land([it.get('pnu') for k in kinds for it in got[k]])
-        except (ValueError, api.ApiError) as e:
+            rs = rings(g)
+        except ValueError as e:
             return self.msg(f'사업지 분석 · {e}')
-        finally:
-            QApplication.restoreOverrideCursor()
+        self.job = Job(kinds, rs, api.setting('bizland', 'true') != 'false', lambda job, ok: self.got(job, ok, g))
+        self.stage.setText(self.job.stage)
+        self.bar.setValue(0)
+        self.prog.show()
+        self.go.setEnabled(False)
+        self.timer.start()
+        QgsApplication.taskManager().addTask(self.job)
+
+    def got(self, job, ok, g):
+        """분석 끝 (QGIS 화면 쪽에서) → 레이어 · 결과 카드"""
+        self.job = None
+        self.timer.stop()
+        self.prog.hide()
+        self.go.setEnabled(True)
+        self.after()
+        if not ok or job.got is None:
+            return self.msg(f'사업지 분석 · {job.err or "취소"}')
+        kinds, got, lands = job.kinds, job.got, job.lands
         self.n += 1
         name = f'좌표랩_사업지 {self.n}'
         lyrs = [layer(k, got[k], lands, f"{name} · {'건물' if k == 'buildings' else '필지'}") for k in kinds]
         self.res = dict(name=name, g=g, layers=lyrs, range=outline(g, f'{name} · 범위'), lands=lands, got=got, added=False)
-        self.show_res(cut, note)
-        if note:
-            self.msg(note)
+        self.show_res(job.cut, job.note)
+        n = ' · '.join(f"{'건물' if k == 'buildings' else '필지'} {len(got[k]):,}" for k in kinds)
+        self.msg(f'사업지 분석 끝 · {n}' + (f' · {job.note}' if job.note else ' · 패널에서 [레이어 추가] · [위치도] · [엑셀]'),
+                 Qgis.Warning if job.note else Qgis.Success)
 
     def show_res(self, cut=False, note=''):
         r = self.res
@@ -443,8 +518,7 @@ class BizTab(QWidget):
             self.add()
             import processing
             return processing.execAlgorithmDialog('coordlab:capture', {'INPUT': r['range'].id()})
-        d = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation) or os.path.expanduser('~')
-        path, _ = QFileDialog.getSaveFileName(self, '엑셀 저장', os.path.join(d, f"{r['name']}_{datetime.now():%Y%m%d}.xlsx"), 'Excel (*.xlsx)')
+        path, _ = QFileDialog.getSaveFileName(self, '엑셀 저장', os.path.join(api.folder(), f"{r['name']}_{datetime.now():%Y%m%d}.xlsx"), 'Excel (*.xlsx)')
         if not path:
             return
         try:

@@ -1,10 +1,11 @@
 """좌표랩 서버 호출 (QGIS 네트워크 설정 · 프록시를 그대로 씀). 엑셀 추가 기능과 같은 API:
 키가 없으면 이 PC 의 기기 ID 로 체험 10,000건, 내 계정 API 키를 넣으면 그 계정 한도"""
 import json
+import os
 import secrets
 
 from qgis.core import QgsBlockingNetworkRequest, QgsNetworkAccessManager, QgsSettings
-from qgis.PyQt.QtCore import QByteArray, QUrl
+from qgis.PyQt.QtCore import QByteArray, QStandardPaths, QUrl
 from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 
 SITE = 'https://geocoding.anytoolbox.co.kr'
@@ -21,6 +22,14 @@ def setting(k, default=''):
 
 def set_setting(k, v):
     QgsSettings().setValue(S + k, v)
+
+
+DL = os.path.join(QStandardPaths.writableLocation(QStandardPaths.DownloadLocation) or os.path.expanduser('~'), 'coordlab capture')   # 저장 폴더 기본값
+
+
+def folder():
+    """설정 탭 「저장 폴더」 (캡처 · 위치도 · 엑셀) · 비우면 다운로드 폴더 안 coordlab capture"""
+    return setting('folder') or DL
 
 
 def device():

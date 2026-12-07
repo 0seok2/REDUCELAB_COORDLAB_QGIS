@@ -1,4 +1,4 @@
-"""프로세싱 툴박스 「좌표랩」: 주소 → 좌표 · 좌표 → 주소 · 반경 건물 · 필지 · 위치도 일괄 출력 · 토지 정보 · 행정구역 경계"""
+"""프로세싱 툴박스 「좌표랩」: 1 주소 → 좌표 · 2 좌표 → 주소 · 3 위치도 일괄 출력 (사업지 · 토지 정보 · 경계는 패널로)"""
 import math
 import os
 import re
@@ -10,14 +10,14 @@ from qgis.core import (QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSyste
                        QgsProcessingException, QgsProcessingLayerPostProcessorInterface, QgsProcessingParameterBoolean,
                        QgsProcessingParameterCrs, QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink,
                        QgsProcessingParameterFeatureSource, QgsProcessingParameterField, QgsProcessingParameterNumber,
-                       QgsProcessingParameterExtent, QgsProcessingParameterPoint, QgsProcessingProvider, QgsRendererCategory, QgsWkbTypes,
+                       QgsProcessingProvider, QgsRendererCategory, QgsWkbTypes,
                        QgsLineSymbol, QgsMapRendererParallelJob, QgsMapSettings, QgsProcessingParameterDefinition,
-                       QgsProcessingParameterFolderDestination, QgsProcessingParameterScale, QgsProcessingParameterString, QgsProject, QgsRectangle, QgsSingleSymbolRenderer,
+                       QgsProcessingParameterFolderDestination, QgsProcessingParameterScale, QgsProject, QgsRectangle, QgsSingleSymbolRenderer,
                        QgsVectorLayer)
 from qgis.PyQt.QtCore import QEventLoop, QPointF, QRectF, QSize, QStandardPaths, Qt, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QPainter, QPen, QPolygonF
 
-from . import api, bounds
+from . import api
 
 WGS84 = QgsCoordinateReferenceSystem('EPSG:4326')
 UTMK = QgsCoordinateReferenceSystem('EPSG:5179')   # 건물 · 필지 모양은 서버에서 이 좌표계로 옴
@@ -38,8 +38,6 @@ class Style(QgsProcessingLayerPostProcessorInterface):
         self.field = field
 
     def postProcessLayer(self, layer, context, feedback):
-        if self.field is None:   # 행정구역 경계: 보라 점선 · 이름 라벨
-            return bounds.style(layer)
         cats = []
         seen = set(layer.uniqueValues(layer.fields().indexOf(self.field)))
         if layer.geometryType() == QgsWkbTypes.PolygonGeometry:   # 건물 용도 · 지목: 많은 순서대로 색
@@ -82,18 +80,6 @@ def quota_note(feedback, rows):
     feedback.pushInfo('사용량 · ' + text)
     if left is not None and rows > left:
         feedback.reportError(f'경고 · 잔여 {left:,} < 행 {rows:,} (중간 중단 가능 · 성공 건만 차감)', False)
-
-
-def need_pro(what, feedback=None):
-    """PRO 전용 기능: 키 · 요금제 확인 (아니면 멈춤)"""
-    if not api.setting('key').strip():
-        raise QgsProcessingException(f'{what} · PRO 전용 · 좌표랩 패널 › 설정 탭에 PRO 계정 키 입력 ({api.SITE}/login.html)')
-    try:
-        r = api.call('/api/license', feedback=feedback)
-    except api.ApiError as e:
-        raise QgsProcessingException(f'키 확인 실패 · {e}')
-    if r.get('plan') != 'pro':
-        raise QgsProcessingException(f"{what} · PRO 전용 · 지금 {api.plan_text(r).split(' · ')[0]} · 내 계정에서 PRO 신청 ({api.SITE}/login.html)")
 
 
 class Base(QgsProcessingAlgorithm):
@@ -273,122 +259,6 @@ class Reverse(Base):
         return {'OUTPUT': dest}
 
 
-class Area(Base):
-    KINDS = [('건축물', '/api/buildings', 'buildings'), ('지적도 (필지 · 지목)', '/api/parcels', 'parcels')]
-    BLD = [('nm', '건물명', 0), ('dong', '동', 0), ('use', '용도', 0), ('etc', '기타용도', 0), ('struct', '구조', 0), ('road', '도로명주소', 0), ('jibun', '지번주소', 0),
-           ('zip', '우편번호', 0), ('site', '대지면적', 1), ('area', '건축면적', 1), ('bcr', '건폐율', 1), ('gfa', '연면적', 1), ('far', '용적률', 1),
-           ('h', '높이', 1), ('gro', '지상층', 1), ('und', '지하층', 1), ('hh', '세대수', 1), ('park', '주차', 1), ('appr', '사용승인일', 0), ('sn', '건물관리번호', 0)]
-    PCL = [('jibun', '지번', 0), ('use', '지목', 0), ('site', '면적', 1), ('pnu', 'PNU', 0)]
-
-    def name(self):
-        return 'area'
-
-    def displayName(self):
-        return '3. 사업지 건물 · 필지 (반경 · 영역)'
-
-    def shortHelpString(self):
-        return ('범위: 셋 중 하나 (여러 개면 폴리곤 > 사각형 > 반경)\n'
-                '  · 중심점 (… → 지도에서 선택) + 반경 (최대 3,000m)\n'
-                '  · 사각형 영역 (▾ → 지도 캔버스에서 그리기) · PRO\n'
-                '  · 폴리곤 레이어 (선택한 객체만 가능) · PRO\n'
-                '출력: 범위에 걸친 건물 (건축물대장) 또는 필지 (지목 · 면적) 폴리곤\n'
-                '한도: 범위 하나 최대 30 km² · 폴리곤이 떨어져 있으면 조각마다 분석 1회\n'
-                '사용량: 분석 1회씩 · 하루 한도: 키 없음 2 · 무료 회원 10 · basic 50 · pro 200')
-
-    def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterEnum('KIND', '대상', [k[0] for k in self.KINDS], defaultValue=0))
-        self.addParameter(QgsProcessingParameterPoint('CENTER', '중심점', optional=True))
-        self.addParameter(QgsProcessingParameterNumber('RADIUS', '반경 (m)', QgsProcessingParameterNumber.Integer, 300, minValue=10, maxValue=3000))
-        self.addParameter(QgsProcessingParameterExtent('EXTENT', '사각형 영역 (PRO)', optional=True))
-        self.addParameter(QgsProcessingParameterFeatureSource('POLY', '폴리곤 레이어 (PRO)', [QgsProcessing.TypeVectorPolygon], optional=True))
-        self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPolygon))
-
-    def processAlgorithm(self, params, context, feedback):
-        label, path, key = self.KINDS[self.parameterAsEnum(params, 'KIND', context)]
-        cols = self.BLD if key == 'buildings' else self.PCL
-        areas = self.areas(params, context, feedback)
-        items, seen, cut = [], set(), False
-        for n, area in enumerate(areas):
-            if feedback.isCanceled():
-                break
-            try:
-                res = api.call(path, {'area': area}, feedback)
-            except api.ApiError as e:
-                if not items:
-                    raise QgsProcessingException(str(e))
-                feedback.reportError(f'중단 · {n + 1}번째 범위 · {e} (앞 범위 결과는 저장)')
-                break
-            cut = cut or bool(res.get('truncated'))
-            for it in res.get(key) or []:   # 범위가 여러 개면 겹친 건물 · 필지는 한 번만
-                k = it.get('sn') or it.get('pnu') or str(it.get('geom'))[:200]
-                if k not in seen:
-                    seen.add(k)
-                    items.append(it)
-            if len(areas) > 1:
-                feedback.setProgress((n + 1) / len(areas) * 100)
-        fields = QgsFields()
-        for _, n, num in cols:
-            fields.append(QgsField(n, QVariant.Double if num else QVariant.String))
-        sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, QgsWkbTypes.MultiPolygon, UTMK)
-        for it in items:
-            rings = [[QgsPointXY(g[i], g[i + 1]) for i in range(0, len(g) - 1, 2)] for g in it.get('geom') or []]
-            if not rings or len(rings[0]) < 3:
-                continue
-            o = QgsFeature(fields)
-            g = QgsGeometry.fromPolygonXY(rings)
-            if not g.isGeosValid():   # 꼬인 · 겹친 테두리는 고쳐서 넣음 (다른 도구에서 '잘못된 도형' 으로 멈추지 않게)
-                g = g.makeValid().convertToType(QgsWkbTypes.PolygonGeometry, True) or QgsGeometry()
-            if g.isEmpty():
-                continue
-            g.convertToMultiType()
-            o.setGeometry(g)
-            o.setAttributes([number(it.get(k)) if num else str(it.get(k) or '') for k, _, num in cols])
-            sink.addFeature(o, QgsFeatureSink.FastInsert)
-        feedback.pushInfo(f'{label} {len(items):,}개 · 범위 {len(areas)}개' + (' (상한 초과 · 일부만)' if cut else ''))
-        Style.attach(context, dest, '용도' if key == 'buildings' else '지목')
-        return {'OUTPUT': dest, 'COUNT': len(items)}
-
-    def areas(self, params, context, feedback):
-        """범위 → 서버에 보낼 테두리들 ([[x, y], …] EPSG:5179). 폴리곤 > 사각형 > 반경"""
-        src = self.parameterAsSource(params, 'POLY', context)
-        if src or params.get('EXTENT') not in (None, ''):
-            need_pro('영역으로 가져오기 (사각형 · 폴리곤)', feedback)
-            if src:
-                tr = QgsCoordinateTransform(src.sourceCrs(), UTMK, context.transformContext())
-                gs = []
-                for f in src.getFeatures():
-                    g = QgsGeometry(f.geometry())
-                    if not g.isEmpty():
-                        g.transform(tr)
-                        gs.append(g.makeValid() if not g.isGeosValid() else g)
-                if not gs:
-                    raise QgsProcessingException('폴리곤 레이어에 도형 없음')
-                g = QgsGeometry.unaryUnion(gs)   # 붙어 있는 폴리곤은 하나로
-            else:
-                g = QgsGeometry.fromRect(self.parameterAsExtent(params, 'EXTENT', context, UTMK))
-            out = []
-            for part in g.asGeometryCollection() if g.isMultipart() else [g]:
-                if part.type() != QgsWkbTypes.PolygonGeometry or part.isEmpty():
-                    continue
-                tol = 0.5
-                while sum(len(r) for r in part.asPolygon()) > 1500:   # 서버는 꼭짓점 2,000개까지 → 모양 유지하며 줄임
-                    part, tol = part.simplify(tol), tol * 2
-                ring = part.asPolygon()[0]
-                if ring[0] == ring[-1]:
-                    ring = ring[:-1]
-                out.append([[round(p.x(), 1), round(p.y(), 1)] for p in ring])
-            if len(out) > 20:
-                raise QgsProcessingException(f'떨어진 조각 {len(out)}개 · 최대 20개 (조각마다 분석 1회) · 객체를 골라 나눠 실행')
-            if len(out) > 1:
-                feedback.pushInfo(f'떨어진 조각 {len(out)}개 → 분석 {len(out)}회')
-            return out
-        if params.get('CENTER') in (None, ''):
-            raise QgsProcessingException('범위 없음 · 중심점 · 사각형 영역 · 폴리곤 레이어 중 하나')
-        c = self.parameterAsPoint(params, 'CENTER', context, UTMK)   # 찍은 점을 EPSG:5179(m) 로
-        r = self.parameterAsInt(params, 'RADIUS', context)
-        return [[[round(c.x() + r * math.cos(a * math.pi / 32), 1), round(c.y() + r * math.sin(a * math.pi / 32), 1)] for a in range(64)]]
-
-
 class Capture(Base):
     """아틀라스를 간단하게: 객체마다 확대 → 축척 맞춤 → PNG (+ .pgw) 저장. 레이어 · 스타일은 지금 지도 그대로"""
     STD = [100, 200, 250, 500, 1000, 1200, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000]
@@ -404,7 +274,7 @@ class Capture(Base):
         return 'capture'
 
     def displayName(self):
-        return '4. 위치도 일괄 출력'
+        return '3. 위치도 일괄 출력'
 
     def shortHelpString(self):
         return ('입력: 레이어 (선택한 객체만 가능)\n'
@@ -664,137 +534,6 @@ class Capture(Base):
             p.drawText(r, Qt.AlignCenter, t)
 
 
-class Land(Base):
-    """레이어 객체마다 그 필지의 용도지역 · 공시지가 · 소유 구분 … (PRO · 서버가 브이월드 토지특성 · 토지이용계획 · 토지소유 조회)"""
-    OUT = [('PNU', 'pnu', 0), ('용도지역', 'use', 0), ('지역지구', 'zones', 0), ('지목', 'jimok', 0), ('면적_㎡', 'area', 1), ('공시지가', 'price', 1),
-           ('기준년도', 'year', 0), ('공시지가_추이', 'trend', 0), ('이용상황', 'sit', 0), ('도로접면', 'road', 0), ('지형높이', 'height', 0),
-           ('지형형상', 'shape', 0), ('소유구분', 'owner', 0), ('토지_오류', 'error', 0)]
-    BATCH, MAX = 200, 5000
-
-    def name(self):
-        return 'land'
-
-    def displayName(self):
-        return '5. 토지 정보 붙이기 (PRO)'
-
-    def shortHelpString(self):
-        return ('입력: 필지 · 건물 · 점 레이어 (선택한 객체만 가능)\n'
-                '기준: PNU 필드가 있으면 그 필지, 없으면 객체 위 한 점이 든 필지\n'
-                '출력: 원래 필드 + 용도지역 · 지역지구 · 지목 · 면적 · 공시지가(최근 · 5년 추이) · 이용상황 · 도로접면 · 지형 · 소유구분\n'
-                '자료: 국토교통부 토지특성 · 토지이용계획 · 토지소유 (브이월드, 30일 캐시)\n'
-                f'한도: 1회 {self.MAX:,}객체 · 하루 20,000필지 · 조건: PRO')
-
-    def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterFeatureSource('INPUT', '입력 레이어', [QgsProcessing.TypeVectorAnyGeometry]))
-        self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어'))
-
-    def processAlgorithm(self, params, context, feedback):
-        need_pro('토지 정보', feedback)
-        src = self.parameterAsSource(params, 'INPUT', context)
-        feats = list(src.getFeatures())
-        if len(feats) > self.MAX:
-            raise QgsProcessingException(f'객체 {len(feats):,}개 · 1회 최대 {self.MAX:,}개 (선택한 객체만으로 나눠 실행)')
-        fields = QgsFields(src.fields())
-        names = []
-        for n, _, num in self.OUT:
-            k = n if fields.indexOf(n) < 0 else n + '_토지'
-            names.append(k)
-            fields.append(QgsField(k, QVariant.Double if num else QVariant.String))
-        pf = next((n for n in src.fields().names() if n.lower() == 'pnu'), None)
-        tr = QgsCoordinateTransform(src.sourceCrs(), UTMK, context.transformContext())
-        ask = []   # (번호, pnu | None, 점 | None)
-        for i, f in enumerate(feats):
-            v = str(f[pf]).strip() if pf and f[pf] not in (None, '') else ''
-            if len(v) == 19 and v.isdigit():
-                ask.append((i, v, None))
-            elif not f.geometry().isEmpty():
-                p = f.geometry().pointOnSurface()
-                p.transform(tr)
-                ask.append((i, None, [round(p.asPoint().x(), 1), round(p.asPoint().y(), 1)]))
-        got = {}
-        for kind in ('pnus', 'points'):
-            part = [a for a in ask if (a[1] if kind == 'pnus' else a[2])]
-            for s in range(0, len(part), self.BATCH):
-                if feedback.isCanceled():
-                    break
-                chunk = part[s:s + self.BATCH]
-                try:
-                    res = api.call('/api/land', {kind: [a[1] if kind == 'pnus' else a[2] for a in chunk]}, feedback)
-                except api.ApiError as e:
-                    raise QgsProcessingException(f'토지 정보 · {e}')
-                for a, r in zip(chunk, res.get('results') or []):
-                    got[a[0]] = r
-                feedback.setProgress(len(got) / max(len(ask), 1) * 100)
-                feedback.pushInfo(f'{len(got):,} / {len(ask):,}')
-        sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, src.wkbType(), src.sourceCrs())
-        ok = 0
-        for i, f in enumerate(feats):
-            r = got.get(i) or {}
-            vals = []
-            for n, k, num in self.OUT:
-                v = r.get(k)
-                if k == 'zones':
-                    v = ' · '.join(v or [])
-                elif k == 'trend':
-                    v = ' · '.join(f'{y} {p:,}' for y, p in v or [])
-                vals.append(number(v) if num else (str(v) if v not in (None, '') else ''))
-            ok += bool(r) and not r.get('error')
-            o = QgsFeature(fields)
-            o.setGeometry(f.geometry())
-            o.setAttributes(list(f.attributes()) + vals)
-            sink.addFeature(o, QgsFeatureSink.FastInsert)
-        feedback.pushInfo(f'완료 · {ok:,} / {len(feats):,}필지 조회')
-        return {'OUTPUT': dest, 'COUNT': ok}
-
-
-class Bounds(Base):
-    """시도 · 시군구 · 읍면동 · 법정리 경계 (PRO): 범위 · 이름으로 골라 폴리곤 레이어"""
-
-    def name(self):
-        return 'bounds'
-
-    def displayName(self):
-        return '6. 행정구역 경계 (PRO)'
-
-    def shortHelpString(self):
-        return ('단계: 시도 · 시군구 · 읍면동(행정동) · 법정리\n'
-                '범위: 사각형 (▾ → 지도 캔버스에서 그리기 · 현재 화면) · 비우면 전국\n'
-                '이름: 쉼표로 여러 개 (예: 대구광역시 중구, 대구광역시 남구) · 범위와 같이 쓰면 둘 다 맞는 것\n'
-                '법정리: 범위나 이름(시도 이름 포함)이 필요\n'
-                '출력: 코드 · 이름 · 시도 · 시군구 · 읍면동 · 면적 (EPSG:4326)\n'
-                '자료: 좌표랩 경계 파일을 이 PC 에 30일 보관 · 조건: PRO')
-
-    def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterEnum('LEVEL', '단계', [lv[0] for lv in bounds.LEVELS], defaultValue=2))
-        self.addParameter(QgsProcessingParameterExtent('EXTENT', '범위 (비우면 전국)', optional=True))
-        self.addParameter(QgsProcessingParameterString('NAMES', '이름 (쉼표로 여러 개)', optional=True))
-        self.addParameter(QgsProcessingParameterFeatureSink('OUTPUT', '결과 레이어', QgsProcessing.TypeVectorPolygon))
-
-    def processAlgorithm(self, params, context, feedback):
-        need_pro('행정구역 경계', feedback)
-        level = self.parameterAsEnum(params, 'LEVEL', context)
-        rect = self.parameterAsExtent(params, 'EXTENT', context, WGS84) if params.get('EXTENT') not in (None, '') else None
-        names = self.parameterAsString(params, 'NAMES', context).split(',')
-        try:
-            items = bounds.load(level, rect, names, feedback)
-        except api.ApiError as e:
-            raise QgsProcessingException(str(e))
-        fields = QgsFields()
-        for n, t in bounds.FIELDS:
-            fields.append(QgsField(n, t))
-        sink, dest = self.parameterAsSink(params, 'OUTPUT', context, fields, QgsWkbTypes.MultiPolygon, WGS84)
-        for a, g in items:
-            o = QgsFeature(fields)
-            g = QgsGeometry(g)
-            g.convertToMultiType()
-            o.setGeometry(g)
-            o.setAttributes(a)
-            sink.addFeature(o, QgsFeatureSink.FastInsert)
-        feedback.pushInfo(f'{bounds.LEVELS[level][0]} {len(items):,}개')
-        Style.attach(context, dest, None)
-        return {'OUTPUT': dest, 'COUNT': len(items)}
-
-
 class Provider(QgsProcessingProvider):
     def id(self):
         return 'coordlab'
@@ -808,7 +547,4 @@ class Provider(QgsProcessingProvider):
     def loadAlgorithms(self):
         self.addAlgorithm(Geocode())
         self.addAlgorithm(Reverse())
-        self.addAlgorithm(Area())
         self.addAlgorithm(Capture())
-        self.addAlgorithm(Land())
-        self.addAlgorithm(Bounds())

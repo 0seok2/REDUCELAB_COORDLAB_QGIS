@@ -1,20 +1,22 @@
-"""좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 좌표랩 패널"""
+"""좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 좌표랩 패널 (식별 · 사업지 · 설정) · 화면 캡처 · 엑셀 끌어 놓기"""
+import codecs
 import html
 import os
+import re
 from datetime import datetime
 
-from qgis.core import (NULL, Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsField, QgsGeometry, QgsLocatorFilter,
-                       QgsLocatorResult, QgsMarkerSymbol, QgsPalLayerSettings, QgsPointXY, QgsProject, QgsRasterLayer, QgsRectangle, QgsSingleSymbolRenderer,
-                       QgsTextFormat, QgsVectorLayer, QgsVectorLayerSimpleLabeling)
-from qgis.gui import QgsMapToolEmitPoint, QgsProjectionSelectionWidget
-from qgis.PyQt.QtCore import QStandardPaths, Qt, QTimer, QUrl, QVariant
-from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon
-from qgis.PyQt.QtWidgets import (QAbstractItemView, QAction, QApplication, QCheckBox, QDockWidget, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                                 QFileDialog, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
-                                 QVBoxLayout, QWidget)
+from qgis.core import (NULL, Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDataProvider, QgsFeature, QgsField, QgsGeometry,
+                       QgsLocatorFilter, QgsLocatorResult, QgsMapRendererParallelJob, QgsMapSettings, QgsMarkerSymbol, QgsPalLayerSettings, QgsPointXY, QgsProject,
+                       QgsRasterLayer, QgsRectangle, QgsSingleSymbolRenderer, QgsTextFormat, QgsVectorLayer, QgsVectorLayerSimpleLabeling, QgsWkbTypes)
+from qgis.gui import QgsCustomDropHandler, QgsMapToolEmitPoint, QgsProjectionSelectionWidget, QgsRubberBand
+from qgis.PyQt.QtCore import QEventLoop, QStandardPaths, Qt, QTimer, QUrl, QVariant
+from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon, QImage, QPainter
+from qgis.PyQt.QtWidgets import (QAbstractItemView, QAction, QActionGroup, QApplication, QCheckBox, QDockWidget, QFormLayout, QGridLayout, QHBoxLayout,
+                                 QHeaderView, QInputDialog, QLabel, QLineEdit, QFileDialog, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox,
+                                 QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
-from . import api, bounds, xlsx
-from .algs import Provider
+from . import api, biz, bounds, xlsx
+from .algs import Capture, Provider
 
 ICON = os.path.join(os.path.dirname(__file__), 'icon.png')
 PIN = os.path.join(os.path.dirname(__file__), 'pick.svg')
@@ -51,11 +53,9 @@ def basemap(iface, i):
         iface.mapCanvas().refresh()
 
 
-def boundary(iface, panel, level):
-    """[배경지도 ▾] › 경계 (PRO): 지금 화면에 걸친 경계만 「좌표랩_경계 · 읍면동」으로 (배경지도 바로 위) · level=None 이면 끄기"""
+def boundary(iface, level):
+    """배경지도 메뉴 › 경계 (누구나): 지금 화면에 걸친 경계만 「좌표랩_경계 · 읍면동」으로 (배경지도 바로 위) · level=None 이면 끄기"""
     prj, root = QgsProject.instance(), QgsProject.instance().layerTreeRoot()
-    if level is not None and not panel.settings.pro:
-        return iface.messageBar().pushMessage('좌표랩', '행정구역 경계 · PRO 전용 (설정 탭에서 요금제 확인)', Qgis.Warning, 5)
     prj.removeMapLayers([l.id() for l in prj.mapLayers().values() if l.customProperty(bounds.TAG) is not None])
     if level is None:
         return
@@ -74,6 +74,139 @@ def boundary(iface, panel, level):
     pos = next((i for i, n in enumerate(kids) if getattr(n, 'layer', lambda: None)() and n.layer().customProperty(BASE)), len(kids))
     root.insertLayer(pos, lyr)   # 배경지도 바로 위
     iface.messageBar().pushMessage('좌표랩', f'{lyr.name()} {len(items):,}개 (지금 화면 범위)', Qgis.Info, 3)
+
+
+def snap(iface):
+    """[캡처] 지금 화면 그대로 → 고해상도 PNG · 클립보드 · 다운로드\\coordlab capture (로그인 · 사용량 없음)"""
+    canvas = iface.mapCanvas()
+    ms = QgsMapSettings(canvas.mapSettings())
+    k = int(api.setting('snapx', 2))
+    ms.setOutputSize(ms.outputSize() * k)
+    ms.setOutputDpi(ms.outputDpi() * k)
+    job = QgsMapRendererParallelJob(ms)
+    loop = QEventLoop()
+    job.finished.connect(loop.quit)
+    job.start()
+    if job.isActive():
+        loop.exec_()
+    img = job.renderedImage().convertToFormat(QImage.Format_RGB32)
+    if api.setting('snapmarks', 'true') != 'false':
+        p = QPainter(img)
+        Capture.marks(p, img.size(), ms.outputDpi(), round(canvas.scale()), {'TITLE': False, 'NORTH': True, 'SCALEBAR': True, 'FOOTER': True}, '', ms.destinationCrs())
+        p.end()
+    done, path = [], ''
+    if api.setting('snapclip', 'true') != 'false':
+        QApplication.clipboard().setImage(img)
+        done.append('클립보드에 복사됨 (Ctrl+V)')
+    if api.setting('snapfile', 'true') != 'false':
+        os.makedirs(Capture.DL, exist_ok=True)
+        path = os.path.join(Capture.DL, f'화면_{datetime.now():%Y%m%d_%H%M%S}.png')
+        done.append('파일 저장' if img.save(path, 'PNG', 75) else '파일 저장 실패')
+    m = iface.messageBar().createMessage('좌표랩', '화면 캡처 · ' + (' · '.join(done) or '옵션이 모두 꺼짐 (캡처 아이콘 오른쪽 클릭)'))
+    if path:
+        b = QPushButton('파일 열기')
+        b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
+        m.layout().addWidget(b)
+    iface.messageBar().pushWidget(m, Qgis.Success, 6)
+
+
+def snap_menu(parent):
+    """캡처 아이콘 오른쪽 클릭: 옵션 (바꾸는 즉시 저장)"""
+    m = QMenu(parent)
+    for k, t in (('snapmarks', '축척 막대 · 방위표 · 날짜 넣기'), ('snapclip', '클립보드에 복사'), ('snapfile', '파일로도 저장 (다운로드\\coordlab capture)')):
+        a = m.addAction(t)
+        a.setCheckable(True)
+        a.setChecked(api.setting(k, 'true') != 'false')
+        a.toggled.connect(lambda on, k=k: api.set_setting(k, 'true' if on else 'false'))
+    m.addSection('해상도')
+    g = QActionGroup(m)
+    for x in (1, 2, 3):
+        a = m.addAction(f'화면 × {x}')
+        a.setCheckable(True)
+        a.setChecked(int(api.setting('snapx', 2)) == x)
+        g.addAction(a)
+        a.triggered.connect(lambda _, x=x: api.set_setting('snapx', x))
+    return m
+
+
+def addr_field(lyr):
+    """주소 열 고르기: 이름(주소 · 소재지 …) → 없으면 값이 주소처럼 생긴 열"""
+    names = [f.name() for f in lyr.fields() if f.type() == QVariant.String] or lyr.fields().names()
+    for kw in ('주소', '소재지', 'address', 'addr', '지번', '위치'):
+        hit = next((n for n in names if kw in n.lower()), None)
+        if hit:
+            return hit
+    rows = [f for _, f in zip(range(30), lyr.getFeatures())]
+    pat = re.compile(r'(시|군|구|동|읍|면|리|로|길)\s*\d')
+    return max(names, key=lambda n: sum(bool(pat.search(str(f[n] or ''))) for f in rows), default='')
+
+
+def geocode_file(iface, path):
+    """끌어 놓은 엑셀 · CSV → 레이어로 열고 「1. 주소 → 좌표」 창 (주소 열 미리 골라 둠)"""
+    name = os.path.splitext(os.path.basename(path))[0]
+    lyr = QgsVectorLayer(path, name, 'ogr')
+    if not lyr.isValid():
+        return iface.messageBar().pushMessage('좌표랩', f'파일 열기 실패 · {os.path.basename(path)}', Qgis.Warning, 5)
+    subs = [x.split(QgsDataProvider.sublayerSeparator())[1] for x in lyr.dataProvider().subLayers()]
+    if len(subs) > 1:
+        sheet, ok = QInputDialog.getItem(iface.mainWindow(), '좌표랩 · 엑셀 → 좌표', '시트', subs, 0, False)
+        if not ok:
+            return
+        lyr = QgsVectorLayer(f'{path}|layername={sheet}', f'{name} · {sheet}', 'ogr')
+    if path.lower().endswith('.csv'):   # 한글 CSV 는 CP949 가 많음
+        try:
+            codecs.getincrementaldecoder('utf-8')().decode(open(path, 'rb').read(65536))
+        except UnicodeDecodeError:
+            lyr.setProviderEncoding('CP949')
+    QgsProject.instance().addMapLayer(lyr)
+    import processing
+    processing.execAlgorithmDialog('coordlab:geocode', {'INPUT': lyr.id(), 'FIELD': addr_field(lyr)})
+
+
+class Drop(QgsCustomDropHandler):
+    """지도 · 레이어 패널에 .xlsx · .xls · .csv 를 끌어 놓으면 → 주소 변환 창 (설정 탭에서 끄면 QGIS 원래대로)"""
+
+    def __init__(self, iface):
+        super().__init__()
+        self.iface = iface
+
+    def customUriProviderKey(self):
+        return 'coordlab'
+
+    def handleFileDrop(self, path):
+        if api.setting('drop', 'true') == 'false' or os.path.splitext(path)[1].lower() not in ('.xlsx', '.xls', '.csv'):
+            return False
+        QTimer.singleShot(0, lambda: geocode_file(self.iface, path))
+        return True
+
+
+_band = []   # 지번 검색으로 강조한 필지 테두리 (다음 검색 때 바꿈)
+
+
+def clear_band(canvas):
+    while _band:
+        canvas.scene().removeItem(_band.pop())
+
+
+def highlight(iface, x, y):
+    """검색으로 간 자리(EPSG:5179)의 필지 → 보라 테두리 3번 깜빡인 뒤 얇게 남김"""
+    def done(r, err):
+        if err or not r.get('geom'):
+            return
+        canvas = iface.mapCanvas()
+        crs = canvas.mapSettings().destinationCrs()
+        g = QgsGeometry.fromPolygonXY([[QgsPointXY(c[i], c[i + 1]) for i in range(0, len(c) - 1, 2)] for c in r['geom']])
+        g.transform(QgsCoordinateTransform(UTMK, crs, QgsProject.instance()))
+        clear_band(canvas)
+        b = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
+        b.setColor(QColor(109, 40, 217, 25))
+        b.setStrokeColor(QColor('#6d28d9'))
+        b.setWidth(2)
+        b.setToGeometry(g)
+        _band.append(b)
+        canvas.flashGeometries([g], crs, QColor(109, 40, 217, 220), QColor(109, 40, 217, 0), 3, 500)
+        iface.messageBar().pushMessage('좌표랩', ' · '.join(filter(None, [short(r.get('jibun')), r.get('use'), f"{r['site']:,.0f}㎡" if r.get('site') else ''])), Qgis.Info, 5)
+    api.call_async(f'/api/parcel?x={x:.1f}&y={y:.1f}', None, done)
 
 
 VERSION = next((l.split('=', 1)[1].strip() for l in open(os.path.join(os.path.dirname(__file__), 'metadata.txt'), encoding='utf-8') if l.startswith('version=')), '')
@@ -113,11 +246,11 @@ class Search(QgsLocatorFilter):
             res.displayString = r.get('road_addr') or r.get('jibun_addr') or r.get('bld_nm') or ''
             res.description = ' · '.join(filter(None, [r.get('bld_nm'), r.get('jibun_addr') if r.get('road_addr') else '']))
             res.group = {'장소': '장소', '건물명': '건물명'}.get(r.get('group'), '주소')
-            res.userData = [r['lon'], r['lat']]
+            res.userData = [r['lon'], r['lat'], r.get('cx') or r.get('x'), r.get('cy') or r.get('y')]   # cx · cy: 건물 가운데 (EPSG:5179)
             self.resultFetched.emit(res)
 
     def triggerResult(self, result):
-        lon, lat = result.userData
+        lon, lat, cx, cy = (list(result.userData) + [None, None])[:4]
         canvas = self.iface.mapCanvas()
         tr = QgsCoordinateTransform(QgsCoordinateReferenceSystem('EPSG:4326'), canvas.mapSettings().destinationCrs(), QgsProject.instance())
         p = tr.transform(QgsPointXY(lon, lat))
@@ -125,13 +258,16 @@ class Search(QgsLocatorFilter):
         d = max(abs(q.x() - p.x()), abs(q.y() - p.y()))
         canvas.setExtent(QgsRectangle(p.x() - d, p.y() - d, p.x() + d, p.y() + d))
         canvas.refresh()
-        canvas.flashGeometries([QgsGeometry.fromPointXY(p)])
+        if cx is None:
+            u = QgsCoordinateTransform(QgsCoordinateReferenceSystem('EPSG:4326'), UTMK, QgsProject.instance()).transform(QgsPointXY(lon, lat))
+            cx, cy = u.x(), u.y()
+        highlight(self.iface, cx, cy)   # 지번 · 주소 자리 필지 강조
 
 
 FIELDS = [('번호', QVariant.Int), ('도로명주소', QVariant.String), ('지번', QVariant.String), ('건물명', QVariant.String), ('우편번호', QVariant.String),
           ('찾은방식', QVariant.String), ('거리_m', QVariant.Double), ('경도', QVariant.Double), ('위도', QVariant.Double), ('식별일시', QVariant.String),
           ('용도지역', QVariant.String), ('지목', QVariant.String), ('면적_㎡', QVariant.Double), ('공시지가', QVariant.Double), ('기준년도', QVariant.String),
-          ('지역지구', QVariant.String), ('PNU', QVariant.String)]   # 용도지역부터: 토지 정보 (PRO)
+          ('지역지구', QVariant.String), ('PNU', QVariant.String)]   # 용도지역부터: 토지 정보 (식별 탭 [토지 정보] 켜면)
 UTMK = QgsCoordinateReferenceSystem('EPSG:5179')
 EUM = 'https://www.eum.go.kr/web/ar/lu/luLandDet.jsp?pnu={}&mode=search&isNoScr=script&selGbn=umd'
 TAG = 'coordlab_pick'   # 이 표시가 붙은 레이어 하나에 계속 쌓음
@@ -139,7 +275,7 @@ NAME = '좌표랩_식별지점'
 WAIT = '조회 중…'
 XY = '좌표만'          # 주소 검색을 끄고 찍은 점 (사용량 없음)
 NOADDR = (WAIT, XY, '오류', '실패')
-COLS = ['#', '주소', '건물명', '매칭', '용도지역', '공시지가', '']
+COLS = ['#', '주소', '건물명', '정확도', '용도지역', '공시지가', '']
 RV = len(COLS) - 1   # ⊕ 로드뷰 칸
 LANDCOLS = (4, 5)
 
@@ -150,6 +286,38 @@ def short(addr):
     while len(w) > 2 and w[0][-1] in '시군구':
         w = w[1:]
     return ' '.join(w) or addr or ''
+
+
+QSS = '''
+QWidget#zl{background:#f6f7f9;color:#1f2733}
+QLabel#title{font-weight:700;font-size:13px}
+QLabel#chip{background:#e8f0fc;color:#1d5fbf;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:600}
+QLabel#lbl{color:#6b7380;font-size:11px;font-weight:600;margin-top:4px}
+QLabel#hint{color:#6b7380}
+QLabel#card{background:#fff;border:1px solid #e1e5ea;border-radius:8px;padding:9px}
+QToolButton#icon{border:0;border-radius:6px;padding:4px;background:transparent}
+QToolButton#icon:hover{background:#e6e9ee}
+QToolButton::menu-indicator{image:none;width:0}
+QTabWidget::pane{border:0}
+QTabBar::tab{background:#eceef2;color:#4a5260;padding:6px 4px;border:0;margin:0 1px 6px 0;border-radius:6px}
+QTabBar::tab:selected{background:#fff;color:#1d5fbf;font-weight:600}
+QPushButton{background:#fff;border:1px solid #d5dae1;border-radius:6px;padding:5px 8px;color:#2b3340}
+QPushButton:hover{border-color:#1d5fbf}
+QPushButton:pressed,QPushButton:checked{background:#eef4ff;border-color:#1d5fbf;color:#1d5fbf}
+QPushButton:disabled{color:#a0a7b1;background:#f1f2f4;border-color:#e4e7eb}
+QPushButton#primary,QToolButton#primary{background:#1d5fbf;color:#fff;border:0;border-radius:6px;font-weight:600;padding:8px}
+QPushButton#primary:hover,QToolButton#primary:hover{background:#174c99}
+QToolButton#primary:checked{background:#123d7a}
+QTableWidget{background:#fff;border:1px solid #e1e5ea;border-radius:6px;gridline-color:#f0f1f3;selection-background-color:#dbe8fb;selection-color:#1f2733}
+QHeaderView::section{background:#f3f4f6;border:0;padding:3px;color:#4a5260}
+'''
+
+
+def lbl(t, name='lbl'):
+    x = QLabel(t)
+    x.setObjectName(name)
+    x.setWordWrap(True)
+    return x
 
 
 def val(f, n):
@@ -167,18 +335,19 @@ class Num(QTableWidgetItem):
 class SettingsBox(QWidget):
     """설정 탭: 바꾸는 즉시 저장 (확인 버튼 없음)"""
 
-    def __init__(self, corner):
+    def __init__(self):
         super().__init__()
-        self.corner = corner   # 탭 줄 오른쪽 「잔여 9,726」
-        self.pro = False       # 요금제 PRO 면 토지 정보 · 엑셀 저장 · 경계
-        self.on_plan = lambda pro: None
+        self.lic = {}   # /api/license 응답 (키가 확인되면 'key' 있음 = 로그인)
+        self.on_plan = lambda r: None
         v = QVBoxLayout(self)
+        v.setContentsMargins(4, 6, 4, 4)
+        v.addWidget(lbl('계정'))
         f = QFormLayout()
         v.addLayout(f)
         self.key = QLineEdit(api.setting('key'))
         self.key.setEchoMode(QLineEdit.PasswordEchoOnEdit)
         self.key.setPlaceholderText('미입력 시 체험판')
-        self.key.setToolTip('내 계정 › API 키 붙여 넣기. 비우면 이 PC 체험 10,000건')
+        self.key.setToolTip('내 계정 › API 키 붙여 넣기 = 로그인. 비우면 이 PC 체험 10,000건')
         self.key.editingFinished.connect(self.save_key)
         h = QHBoxLayout()
         h.addWidget(self.key, 1)
@@ -193,6 +362,21 @@ class SettingsBox(QWidget):
         self.bar.setTextVisible(False)
         self.bar.setMaximumHeight(6)
         f.addRow('', self.bar)
+        v.addWidget(lbl('사업지 내보내기 · 제외 항목'))
+        ex = biz.excluded()
+        for title, groups, p in (('필지 · 토지 정보', biz.LAND_GROUPS, 'L:'), ('건물 · 건축물대장', biz.BLD_GROUPS, 'B:')):
+            v.addWidget(lbl(title, 'hint'))
+            g = QGridLayout()
+            g.setContentsMargins(0, 0, 0, 0)
+            for i, n in enumerate(groups):
+                c = QCheckBox(n)
+                c.setChecked(p + n in ex)
+                c.toggled.connect(lambda on, k=p + n: self.excl(k, on))
+                g.addWidget(c, i // 2, i % 2)
+            v.addLayout(g)
+        v.addWidget(lbl('기본값'))
+        f = QFormLayout()
+        v.addLayout(f)
         self.crs = QgsProjectionSelectionWidget()
         self.crs.setCrs(QgsCoordinateReferenceSystem(api.setting('crs', 'EPSG:4326')))
         self.crs.crsChanged.connect(lambda c: api.set_setting('crs', c.authid() or 'EPSG:4326'))
@@ -203,22 +387,30 @@ class SettingsBox(QWidget):
         self.radius.setSuffix(' m')
         self.radius.setValue(int(api.setting('radius', 300)))
         self.radius.valueChanged.connect(lambda v: api.set_setting('radius', v))
-        self.radius.setToolTip('건물 위가 아니면 이 반경 안 가장 가까운 건물 주소 (없으면 실패)')
+        self.radius.setToolTip('식별: 건물 위가 아니면 이 반경 안 가장 가까운 건물 주소 (없으면 실패)')
         f.addRow('검색 반경', self.radius)
-        self.prolist = QLabel()
-        self.prolist.setOpenExternalLinks(True)
-        self.prolist.setWordWrap(True)
-        f.addRow('PRO 기능', self.prolist)
+        drop = QCheckBox('엑셀 · CSV 끌어 놓기 → 주소 변환 창')
+        drop.setChecked(api.setting('drop', 'true') != 'false')
+        drop.toggled.connect(lambda on: api.set_setting('drop', 'true' if on else 'false'))
+        f.addRow(drop)
+        v.addStretch(1)
         links = QLabel(f'<a href="{api.SITE}/">내 계정</a> · <a href="{api.SITE}/help.html#qgis">도움말</a> · <a href="mailto:reducelab@naver.com">문의</a>'
                        f'<span style="color:#888"> · v{VERSION}</span>')
         links.setOpenExternalLinks(True)
         v.addWidget(links)
-        v.addStretch(1)
         self.later = QTimer(self)   # 연달아 찍을 때는 마지막에 한 번만 사용량을 다시 물음
         self.later.setSingleShot(True)
         self.later.setInterval(1500)
         self.later.timeout.connect(self.check)
         self.check()
+
+    def excl(self, k, on):
+        s = biz.excluded()
+        (s.add if on else s.discard)(k)
+        api.set_setting('excl', '|'.join(sorted(s)))
+
+    def logged_in(self):
+        return bool(self.lic.get('key'))
 
     def save_key(self):
         if self.key.text().strip() != api.setting('key'):
@@ -230,16 +422,12 @@ class SettingsBox(QWidget):
         api.call_async('/api/license', None, self.show_usage)
 
     def show_usage(self, r, err):
-        self.pro = not err and r.get('plan') == 'pro'
-        state = '<span style="color:#16a34a">사용 가능</span>' if self.pro else f'<a href="{api.SITE}/login.html">🔒 PRO 신청</a>'
-        self.prolist.setText('<br>'.join(f'{n} · {state}' for n in ('토지 정보 (패널 · 5번)', '엑셀 저장', '행정구역 경계 (메뉴 · 6번)', '3번 사각형 · 폴리곤 범위')))
-        self.on_plan(self.pro)
+        self.lic = {} if err else r
+        self.on_plan(self.lic)
         if err:
-            self.corner.setText('')
             return self.used.setText(f'연결 실패 · {err}')
         used, lim = int(r.get('used') or 0), int(r.get('limit') or 0)
-        self.used.setText(api.plan_text(r))
-        self.corner.setText(f'잔여 {max(0, lim - used):,}')
+        self.used.setText(f'{api.plan_text(r)} · 잔여 {max(0, lim - used):,}')
         self.bar.setMaximum(max(lim, 1))
         self.bar.setValue(min(used, lim))
 
@@ -252,57 +440,80 @@ class Panel(QDockWidget):
         self.setObjectName('CoordLabPanel')
         self.iface = iface
         w = QWidget()
+        w.setObjectName('zl')
+        w.setStyleSheet(QSS)
         v = QVBoxLayout(w)
-        h = QHBoxLayout()
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(6)
+        h = QHBoxLayout()   # 상단 바: 로고 · 좌표랩 · 요금제 · [캡처] [배경지도]
+        logo = QLabel()
+        logo.setPixmap(QIcon(ICON).pixmap(18, 18))
+        h.addWidget(logo)
+        h.addWidget(lbl('좌표랩', 'title'))
+        self.chip = lbl('체험판', 'chip')
+        h.addWidget(self.chip)
+        h.addStretch(1)
+        cam = QToolButton()
+        cam.setObjectName('icon')
+        cam.setIcon(QgsApplication.getThemeIcon('/mActionSaveMapAsImage.svg'))
+        cam.setToolTip('지금 화면 캡처 → 클립보드 · 다운로드\\coordlab capture (오른쪽 클릭: 옵션)')
+        cam.clicked.connect(lambda: snap(iface))
+        cam.setContextMenuPolicy(Qt.CustomContextMenu)
+        cam.customContextMenuRequested.connect(lambda pos: snap_menu(cam).exec_(cam.mapToGlobal(pos)))
+        h.addWidget(cam)
+        bm = QToolButton()
+        bm.setObjectName('icon')
+        bm.setIcon(QgsApplication.getThemeIcon('/mActionAddXyzLayer.svg'))
+        bm.setToolTip('배경지도 · 행정구역 경계 (키 없이 · 누구나 · 레이어 맨 아래에)')
+        bm.setPopupMode(QToolButton.InstantPopup)
+        m = QMenu(bm)
+        m.addSection('배경지도')
+        for i, (name, _) in enumerate(BASEMAPS):
+            m.addAction(name, lambda i=i: basemap(iface, i))
+            if i == len(BASEMAPS) - 2:
+                m.addSeparator()
+        m.addAction('배경지도 끄기', lambda: basemap(iface, None))
+        m.addSection('경계 · 지금 화면 범위')
+        for i, (name, _) in enumerate(bounds.LEVELS):
+            m.addAction(name + ' 경계', lambda i=i: boundary(iface, i))
+        m.addAction('경계 끄기', lambda: boundary(iface, None))
+        bm.setMenu(m)
+        h.addWidget(bm)
+        v.addLayout(h)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setExpanding(True)
+        v.addWidget(self.tabs, 1)
+        self.settings = SettingsBox()
+
+        page = QWidget()
+        pv = QVBoxLayout(page)
+        pv.setContentsMargins(4, 6, 4, 4)
         tb = QToolButton()
+        tb.setObjectName('primary')
         tb.setDefaultAction(pick)   # 메뉴의 [주소 식별]과 같이 켜지고 꺼짐
         tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         tb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        tb.setMinimumHeight(30)
-        h.addWidget(tb, 1)
-        self.lookup = QCheckBox('주소 검색')
+        tb.setMinimumHeight(32)
+        pv.addWidget(tb)
+        h = QHBoxLayout()
+        self.lookup = QCheckBox('주소')
         self.lookup.setToolTip('끄면 점 · 좌표 · 로드뷰만 (사용량 0, 키 불필요)')
         self.lookup.setChecked(api.setting('lookup', 'true') != 'false')
         self.lookup.toggled.connect(lambda on: api.set_setting('lookup', 'true' if on else 'false'))
         h.addWidget(self.lookup)
         self.land = QCheckBox('토지 정보')
-        self.land.setToolTip('PRO · 식별할 때 용도지역 · 공시지가 · 지목 · 면적도 (그 자리 필지)')
+        self.land.setToolTip('식별할 때 용도지역 · 공시지가 · 지목 · 면적도 (그 자리 필지 · 로그인 없이 하루 300필지)')
         self.land.setChecked(api.setting('land', 'false') == 'true')
-        self.land.setEnabled(False)   # 요금제 확인 뒤 PRO 면 켬
         self.land.toggled.connect(lambda on: (api.set_setting('land', 'true' if on else 'false'), self.land_cols()))
         h.addWidget(self.land)
-        bm = QToolButton()
-        bm.setText('배경지도')
-        bm.setToolTip('키 없이 타일 배경지도 · 레이어 맨 아래에')
-        bm.setPopupMode(QToolButton.InstantPopup)
-        m = QMenu(bm)
-        for i, (name, _) in enumerate(BASEMAPS):
-            m.addAction(name, lambda i=i: basemap(iface, i))
-            if i == len(BASEMAPS) - 2:
-                m.addSeparator()
-        m.addSeparator()
-        m.addAction('배경지도 끄기', lambda: basemap(iface, None))
-        m.addSeparator()
-        m.addSection('경계 · 지금 화면 범위 (PRO)')
-        for i, (name, _) in enumerate(bounds.LEVELS):
-            m.addAction(name + ' 경계', lambda i=i: boundary(iface, self, i))
-        m.addAction('경계 끄기', lambda: boundary(iface, self, None))
-        bm.setMenu(m)
-        h.addWidget(bm)
-        v.addLayout(h)
-        self.tabs = QTabWidget()
-        corner = QLabel()
-        corner.setStyleSheet('color:#777;padding:0 4px')
-        self.tabs.setCornerWidget(corner)
-        v.addWidget(self.tabs, 1)
+        h.addStretch(1)
+        pv.addLayout(h)
 
-        page = QWidget()
-        pv = QVBoxLayout(page)
-        pv.setContentsMargins(4, 6, 4, 4)
         self.card = QLabel()
         self.card.setWordWrap(True)
         self.card.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.card.setStyleSheet('QLabel{background:#fff;border:1px solid #cfd6de;border-radius:4px;padding:8px}')
+        self.card.setObjectName('card')
         pv.addWidget(self.card)
         self.btns = []
         for row in (('도로명 복사', '지번 복사', '좌표 복사'), ('로드뷰', '카카오맵', '토지이음', '삭제')):
@@ -341,11 +552,12 @@ class Panel(QDockWidget):
             b.clicked.connect(lambda _, n=name: self.act(n))
             h.addWidget(b)
         pv.addLayout(h)
-        self.tabs.addTab(page, '식별 결과')
-        self.settings = SettingsBox(corner)
-        self.settings.on_plan = lambda pro: (self.land.setEnabled(pro), self.land_cols())
-        self.land_cols()
+        self.tabs.addTab(page, '식별')
+        self.biz = biz.BizTab(iface, self.settings.logged_in)
+        self.tabs.addTab(self.biz, '사업지')
         self.tabs.addTab(self.settings, '설정')
+        self.settings.on_plan = self.on_plan
+        self.land_cols()
         self.setWidget(w)
         QgsProject.instance().layersRemoved.connect(self.sync)   # 레이어를 지우거나 다른 프로젝트를 열면 목록도 맞춤
         QgsProject.instance().readProject.connect(self.sync)
@@ -353,6 +565,11 @@ class Panel(QDockWidget):
 
     def sync(self, *_):
         self.refresh()
+
+    def on_plan(self, r):
+        p = r.get('plan')
+        self.chip.setText(('BASIC' if p == 'basic' else 'PRO' if p == 'pro' else '무료 회원') if r.get('key') else '체험판')
+        self.biz.sync()
 
     def layer(self, make=False):
         for lyr in QgsProject.instance().mapLayers().values():
@@ -433,7 +650,7 @@ class Panel(QDockWidget):
         self.refresh()
 
     def land_cols(self):
-        on = self.land.isEnabled() and self.land.isChecked()
+        on = self.land.isChecked()
         for c in LANDCOLS:
             self.table.setColumnHidden(c, not on)
         self.table.setColumnHidden(3, on)   # 토지 정보를 켜면 「매칭」 대신 용도지역 · 공시지가
@@ -476,7 +693,7 @@ class Panel(QDockWidget):
             t.setCurrentCell(row, 1)
             t.scrollToItem(t.item(row, 0))
         t.blockSignals(False)
-        self.tabs.setTabText(0, f'식별 결과 {len(feats)}' if feats else '식별 결과')
+        self.tabs.setTabText(0, f'식별 {len(feats)}' if feats else '식별')
         self.show_cur()
 
     def cur(self):
@@ -492,7 +709,7 @@ class Panel(QDockWidget):
         self.layer().selectByIds([f.id()])
         how = val(f, '찾은방식')
         kv = [('지번', short(val(f, '지번'))), ('건물명', val(f, '건물명')) if how != '오류' else ('오류', val(f, '건물명')),
-              ('매칭', f"{how} · {f['거리_m']:,.0f}m" if val(f, '거리_m') != '' else how), ('좌표', f"{f['위도']:.6f}, {f['경도']:.6f}"),
+              ('정확도', f"{how} · {f['거리_m']:,.0f}m" if val(f, '거리_m') != '' else how), ('좌표', f"{f['위도']:.6f}, {f['경도']:.6f}"),
               ('용도지역', val(f, '용도지역')), ('지목 · 면적', ' · '.join(v for v in (val(f, '지목'), f"{f['면적_㎡']:,.1f}㎡" if val(f, '면적_㎡') != '' else '') if v)),
               ('공시지가', f"{f['공시지가']:,.0f}원/㎡ ({val(f, '기준년도')})" if val(f, '공시지가') != '' else ''),
               ('지역지구', (lambda z: ' · '.join(z[:3]) + (f' 외 {len(z) - 3}' if len(z) > 3 else ''))(val(f, '지역지구').split(' · ')) if val(f, '지역지구') else '')]
@@ -501,9 +718,9 @@ class Panel(QDockWidget):
                           + ''.join(f"<tr><td style='color:#777;padding-right:8px'>{k}</td><td>{html.escape(str(v))}</td></tr>" for k, v in kv if v != '') + '</table>')
 
     def save_xlsx(self, lyr):
-        """[엑셀 저장] (PRO): 식별 결과 전부 + 시트 「요약」(용도지역별 필지 수 · 면적 · 평균 공시지가)"""
-        if not self.settings.pro:
-            return self.iface.messageBar().pushMessage('좌표랩', '엑셀 저장 · PRO 전용 (설정 탭에서 요금제 확인 · [전체 복사]는 누구나)', Qgis.Warning, 5)
+        """[엑셀 저장] (로그인): 식별 결과 전부 + 시트 「요약」(용도지역별 필지 수 · 면적 · 평균 공시지가)"""
+        if not self.settings.logged_in():
+            return self.iface.messageBar().pushMessage('좌표랩', '엑셀 저장 · 로그인(무료 회원) 필요 · 설정 탭에 API 키 입력 · [전체 복사]는 누구나', Qgis.Warning, 5)
         rows = sorted(lyr.getFeatures(), key=lambda x: x['번호'] or 0) if lyr else []
         if not rows:
             return
@@ -557,7 +774,7 @@ class Panel(QDockWidget):
                                           f'https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat},{lon}'))   # 국외 = 구글 스트리트뷰
         elif name == '토지이음':
             if not val(f, 'PNU'):
-                return self.iface.messageBar().pushMessage('좌표랩', 'PNU 없음 · [토지 정보] 켜고 다시 식별 (PRO)', Qgis.Info, 4)
+                return self.iface.messageBar().pushMessage('좌표랩', 'PNU 없음 · [토지 정보] 켜고 다시 식별', Qgis.Info, 4)
             QDesktopServices.openUrl(QUrl(EUM.format(val(f, 'PNU'))))
         elif name == '카카오맵' and not in_korea(lat, lon):
             QDesktopServices.openUrl(QUrl(f'https://www.google.com/maps/search/?api=1&query={lat},{lon}'))
@@ -587,7 +804,7 @@ class Pick(QgsMapToolEmitPoint):
         self.panel.show()
         self.panel.raise_()
         fid = self.panel.add_point(p.x(), p.y(), WAIT if self.panel.lookup.isChecked() else XY)
-        if self.panel.land.isEnabled() and self.panel.land.isChecked():   # PRO: 그 자리 필지의 토지 정보
+        if self.panel.land.isChecked():   # 그 자리 필지의 토지 정보
             u = QgsCoordinateTransform(QgsCoordinateReferenceSystem('EPSG:4326'), UTMK, QgsProject.instance()).transform(p)
             api.call_async('/api/land', {'points': [[round(u.x(), 1), round(u.y(), 1)]]}, lambda r, err: self.panel.fill_land(fid, r, err))
         if not self.panel.lookup.isChecked():
@@ -605,7 +822,7 @@ class Pick(QgsMapToolEmitPoint):
 class CoordLab:
     def __init__(self, iface):
         self.iface = iface
-        self.provider = self.search = self.action = None
+        self.provider = self.search = self.action = self.drop = None
 
     def initProcessing(self):
         self.provider = Provider()
@@ -636,6 +853,8 @@ class CoordLab:
         self.bar.setObjectName('CoordLabToolbar')
         self.bar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self.bar.addAction(self.action)
+        self.drop = Drop(self.iface)
+        self.iface.registerCustomDropHandler(self.drop)
         self.help = QAction('도움말', win)
         self.help.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(api.SITE + '/help.html#qgis')))
         self.iface.addPluginToMenu('좌표랩', self.help)
@@ -650,3 +869,5 @@ class CoordLab:
         self.iface.removeDockWidget(self.panel)
         self.panel.deleteLater()
         self.iface.removePluginMenu('좌표랩', self.help)
+        self.iface.unregisterCustomDropHandler(self.drop)
+        clear_band(self.iface.mapCanvas())

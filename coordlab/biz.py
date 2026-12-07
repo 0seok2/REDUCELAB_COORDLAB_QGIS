@@ -1,0 +1,454 @@
+"""패널 [사업지] 탭: 범위(반경 · 사각형 · 다각형 · 선택 객체) → 건물 · 필지 + 토지 정보 → 레이어 · 위치도 · 엑셀"""
+import math
+import os
+from datetime import datetime
+
+from qgis.core import (NULL, Qgis, QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDistanceArea, QgsFeature,
+                       QgsField, QgsFillSymbol, QgsGeometry, QgsPointXY, QgsProject, QgsRectangle, QgsRendererCategory, QgsSingleSymbolRenderer,
+                       QgsVectorLayer, QgsWkbTypes)
+from qgis.gui import QgsMapTool, QgsRubberBand
+from qgis.PyQt.QtCore import QStandardPaths, Qt, QUrl, QVariant
+from qgis.PyQt.QtGui import QColor, QDesktopServices
+from qgis.PyQt.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSpinBox, QVBoxLayout,
+                                 QWidget)
+
+from . import api, xlsx
+
+UTMK = QgsCoordinateReferenceSystem('EPSG:5179')   # 서버 건물 · 필지 좌표계 (m)
+PY = 3.305785   # 1평 = ㎡
+# (서버 키, 칸 이름, 숫자?, 제외 묶음 · '' = 늘 있음)
+BLD = [('nm', '건물명', 0, ''), ('dong', '동', 0, ''), ('use', '용도', 0, '용도 · 구조'), ('etc', '기타용도', 0, '용도 · 구조'), ('struct', '구조', 0, '용도 · 구조'),
+       ('road', '도로명주소', 0, ''), ('jibun', '지번주소', 0, ''), ('zip', '우편번호', 0, ''), ('site', '대지면적', 1, '대지 · 연면적'),
+       ('area', '건축면적', 1, '대지 · 연면적'), ('gfa', '연면적', 1, '대지 · 연면적'), ('bcr', '건폐율', 1, '건폐율 · 용적률'), ('far', '용적률', 1, '건폐율 · 용적률'),
+       ('h', '높이', 1, '층수 · 높이'), ('gro', '지상층', 1, '층수 · 높이'), ('und', '지하층', 1, '층수 · 높이'), ('hh', '세대수', 1, '세대 · 주차'),
+       ('park', '주차', 1, '세대 · 주차'), ('appr', '사용승인일', 0, '사용승인일'), ('sn', '건물관리번호', 0, ''), ('pnu', 'PNU', 0, '')]
+PCL = [('jibun', '지번', 0, ''), ('use', '지목', 0, ''), ('site', '면적', 1, ''), ('pnu', 'PNU', 0, '')]
+LAND = [('use', '용도지역', 0, '용도지역'), ('zones', '지역지구', 0, '지역지구'), ('jimok', '지목', 0, '지목 · 면적'), ('area', '토지면적', 1, '지목 · 면적'),
+        ('price', '공시지가', 1, '공시지가'), ('year', '기준년도', 0, '공시지가'), ('trend', '공시지가_추이', 0, '5년 추이'), ('sit', '이용상황', 0, '이용 · 도로'),
+        ('road', '도로접면', 0, '이용 · 도로'), ('height', '지형높이', 0, '지형'), ('shape', '지형형상', 0, '지형'), ('owner', '소유구분', 0, '소유 구분')]
+LAND_GROUPS = list(dict.fromkeys(c[3] for c in LAND))
+BLD_GROUPS = list(dict.fromkeys(c[3] for c in BLD if c[3]))
+MODES = [('반경', '지도에서 중심 찍기'), ('사각형', '사각형 그리기'), ('다각형', '다각형 그리기'), ('선택 객체', '선택 객체로 분석')]
+HINTS = ['지도를 한 번 누르면 그 자리 중심 반경으로 분석', '누른 채 끌어서 사각형 · 놓으면 분석', '클릭으로 꼭짓점 · 더블클릭(또는 오른쪽 클릭)으로 닫기 · Backspace 한 점 취소 · Esc 취소',
+         '지금 레이어에서 고른 폴리곤 객체 (여러 개면 합쳐서)']
+TARGETS = [('건물 + 필지', ('buildings', 'parcels')), ('건물', ('buildings',)), ('필지', ('parcels',))]
+PATH = {'buildings': '/api/buildings', 'parcels': '/api/parcels'}
+PAL = ['#2f6bff', '#16a34a', '#d97706', '#7c3aed', '#0891b2', '#dc2626', '#65a30d', '#db2777', '#a16207', '#475569', '#0d9488', '#9333ea']
+
+
+def excluded():
+    """설정 탭 「사업지 내보내기 · 제외 항목」: {'L:지역지구', 'B:세대 · 주차', …}"""
+    return set(filter(None, api.setting('excl', '').split('|')))
+
+
+def columns(kind):
+    """(기본 칸들, 토지 정보 칸들) · 제외 항목 뺌 · 필지는 지목 · 면적이 이미 있음"""
+    ex = excluded()
+    base = [c for c in (BLD if kind == 'buildings' else PCL) if not c[3] or 'B:' + c[3] not in ex]
+    land = [c for c in LAND if 'L:' + c[3] not in ex and not (kind == 'parcels' and c[3] == '지목 · 면적')]
+    return base, land
+
+
+def rings(g):
+    """EPSG:5179 폴리곤 → 서버에 보낼 테두리들 (조각마다 1개 · 꼭짓점 1,500개 이하로 줄임)"""
+    out = []
+    for part in g.asGeometryCollection() if g.isMultipart() else [g]:
+        if part.type() != QgsWkbTypes.PolygonGeometry or part.isEmpty():
+            continue
+        tol = 0.5
+        while sum(len(r) for r in part.asPolygon()) > 1500:   # 서버는 꼭짓점 2,000개까지
+            part, tol = part.simplify(tol), tol * 2
+        ring = part.asPolygon()[0]
+        if ring[0] == ring[-1]:
+            ring = ring[:-1]
+        out.append([[round(p.x(), 1), round(p.y(), 1)] for p in ring])
+    if not out:
+        raise ValueError('범위에 폴리곤이 없습니다')
+    if len(out) > 20:
+        raise ValueError(f'떨어진 조각 {len(out)}개 · 최대 20개 (조각마다 분석 1회)')
+    return out
+
+
+def text(v, num):
+    if num:
+        try:
+            return float(v) if v not in (None, '') else None
+        except (TypeError, ValueError):
+            return None
+    if isinstance(v, list):   # 지역지구 · 공시지가 추이
+        return ' · '.join(f'{y} {p:,}' if isinstance(y, int) else str(y) for y, p in v) if v and isinstance(v[0], list) else ' · '.join(map(str, v))
+    return str(v) if v not in (None, '') else ''
+
+
+def fetch(kinds, rs):
+    """서버에서 건물 · 필지 (범위가 여러 개면 겹친 것은 한 번) → ({kind: [항목]}, 잘림?)"""
+    got, cut = {}, False
+    for kind in kinds:
+        items, seen = [], set()
+        for area in rs:
+            res = api.call(PATH[kind], {'area': area})
+            cut = cut or bool(res.get('truncated'))
+            for it in res.get(kind) or []:
+                k = it.get('sn') or it.get('pnu') or str(it.get('geom'))[:200]
+                if k not in seen:
+                    seen.add(k)
+                    items.append(it)
+        got[kind] = items
+    return got, cut
+
+
+def land(pnus):
+    """PNU 들 → ({pnu: 토지 정보}, 안내 글 · 한도를 넘으면 받은 데까지만)"""
+    out, note = {}, ''
+    pnus = list(dict.fromkeys(p for p in pnus if p))
+    for s in range(0, len(pnus), 500):
+        try:
+            res = api.call('/api/land', {'pnus': pnus[s:s + 500]})
+        except api.ApiError as e:
+            note = f'토지 정보 {len(out):,} / {len(pnus):,}필지만 · {e}'
+            break
+        for r in res.get('results') or []:
+            if r and not r.get('error'):
+                out[r['pnu']] = r
+    return out, note
+
+
+def layer(kind, items, lands, name):
+    """건물 · 필지 메모리 레이어 (EPSG:5179) · 용도 · 지목 많은 순 색"""
+    base, lc = columns(kind)
+    lyr = QgsVectorLayer('MultiPolygon?crs=EPSG:5179', name, 'memory')
+    lyr.dataProvider().addAttributes([QgsField(c[1], QVariant.Double if c[2] else QVariant.String) for c in base + lc])
+    lyr.updateFields()
+    fs = []
+    for it in items:
+        rr = [[QgsPointXY(g[i], g[i + 1]) for i in range(0, len(g) - 1, 2)] for g in it.get('geom') or []]
+        if not rr or len(rr[0]) < 3:
+            continue
+        g = QgsGeometry.fromPolygonXY(rr)
+        if not g.isGeosValid():
+            g = g.makeValid().convertToType(QgsWkbTypes.PolygonGeometry, True) or QgsGeometry()
+        if g.isEmpty():
+            continue
+        g.convertToMultiType()
+        lr = lands.get(it.get('pnu')) or {}
+        f = QgsFeature(lyr.fields())
+        f.setGeometry(g)
+        f.setAttributes([text(it.get(c[0]), c[2]) for c in base] + [text(lr.get(c[0]), c[2]) for c in lc])
+        fs.append(f)
+    lyr.dataProvider().addFeatures(fs)
+    lyr.updateExtents()
+    fld = '용도' if kind == 'buildings' and lyr.fields().indexOf('용도') >= 0 else '지목' if lyr.fields().indexOf('지목') >= 0 else None
+    if fld:
+        cnt = {}
+        for f in lyr.getFeatures():
+            cnt[f[fld]] = cnt.get(f[fld], 0) + 1
+        cats = []
+        for i, v in enumerate(sorted(cnt, key=lambda v: -cnt[v])):
+            c = PAL[i] if i < len(PAL) else '#94a3b8'
+            sym = QgsFillSymbol.createSimple({'color': ','.join(str(int(c[j:j + 2], 16)) for j in (1, 3, 5)) + ',150', 'outline_color': c, 'outline_width': '0.3'})
+            cats.append(QgsRendererCategory(v, sym, f'{v} ({cnt[v]:,})'))
+        lyr.setRenderer(QgsCategorizedSymbolRenderer(fld, cats))
+    return lyr
+
+
+def outline(g, name):
+    lyr = QgsVectorLayer('MultiPolygon?crs=EPSG:5179', name, 'memory')
+    lyr.dataProvider().addAttributes([QgsField('면적_㎡', QVariant.Double), QgsField('면적_평', QVariant.Double)])
+    lyr.updateFields()
+    f = QgsFeature(lyr.fields())
+    g = QgsGeometry(g)
+    g.convertToMultiType()
+    f.setGeometry(g)
+    f.setAttributes([round(g.area(), 1), round(g.area() / PY, 1)])
+    lyr.dataProvider().addFeatures([f])
+    lyr.updateExtents()
+    lyr.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({'style': 'no', 'outline_color': '#6d28d9', 'outline_width': '0.8', 'outline_style': 'dash'})))
+    return lyr
+
+
+def cell(v):
+    return None if v is None or v == NULL else v
+
+
+def save_xlsx(path, layers, lands):
+    """시트: 범위 레이어 빼고 레이어마다 1개 + 요약(용도지역별 필지 수 · 면적 · 평균 공시지가)"""
+    sheets = []
+    for lyr in layers:
+        names = lyr.fields().names()
+        num = {n: ('#,##0' if n in ('공시지가', '세대수', '주차', '지상층', '지하층') else '#,##0.0') for n in names
+               if lyr.fields().field(n).type() == QVariant.Double}
+        sheets.append((lyr.name().split(' · ')[-1], names, [[cell(v) for v in f.attributes()] for f in lyr.getFeatures()], [num.get(n) for n in names]))
+    grp = {}
+    for r in lands.values():
+        g = grp.setdefault(r.get('use') or '(없음)', [0, 0.0, []])
+        g[0] += 1
+        g[1] += r.get('area') or 0
+        if r.get('price'):
+            g[2].append(r['price'])
+    if grp:
+        summ = [[k, g[0], round(g[1], 1), round(sum(g[2]) / len(g[2])) if g[2] else None] for k, g in sorted(grp.items(), key=lambda kv: -kv[1][0])]
+        sheets.append(('요약', ['용도지역', '필지 수', '면적 합_㎡', '평균 공시지가'], summ, [None, '#,##0', '#,##0.0', '#,##0']))
+    xlsx.write(path, sheets)
+
+
+class Draw(QgsMapTool):
+    """반경: 클릭 · 사각형: 누른 채 끌기 · 다각형: 클릭 꼭짓점 · 더블클릭 / 오른쪽 클릭 닫기 · Backspace 한 점 취소 · Esc 취소"""
+
+    def __init__(self, canvas, mode, done, say):
+        super().__init__(canvas)
+        self.mode, self.done, self.say = mode, done, say
+        self.pts, self.start, self.closed = [], None, False
+        self.rb = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
+        self.rb.setColor(QColor(109, 40, 217, 40))
+        self.rb.setStrokeColor(QColor('#6d28d9'))
+        self.rb.setWidth(2)
+        self.da = QgsDistanceArea()
+        self.da.setSourceCrs(canvas.mapSettings().destinationCrs(), QgsProject.instance().transformContext())
+        self.da.setEllipsoid('WGS84')
+        self.setCursor(Qt.CrossCursor)
+
+    def show(self, g):
+        self.rb.setToGeometry(g)
+        a = self.da.measureArea(g) if g and not g.isEmpty() else 0
+        self.say(f'{a:,.0f}㎡ ({a / PY:,.0f}평)' if a else '')
+
+    def canvasPressEvent(self, e):
+        if self.mode == 1 and e.button() == Qt.LeftButton:
+            self.start = self.toMapCoordinates(e.pos())
+
+    def canvasMoveEvent(self, e):
+        p = self.toMapCoordinates(e.pos())
+        if self.mode == 1 and self.start:
+            self.show(QgsGeometry.fromRect(QgsRectangle(self.start, p)))
+        elif self.mode == 2 and self.pts:
+            self.show(QgsGeometry.fromPolygonXY([self.pts + [p]]) if len(self.pts) > 1 else QgsGeometry.fromPolylineXY(self.pts + [p]))
+
+    def canvasReleaseEvent(self, e):
+        p = self.toMapCoordinates(e.pos())
+        if self.mode == 0 and e.button() == Qt.LeftButton:
+            return self.finish(QgsGeometry.fromPointXY(p))
+        if self.mode == 1 and self.start:
+            r, self.start = QgsRectangle(self.start, p), None
+            if r.width() and r.height():
+                self.finish(QgsGeometry.fromRect(r))
+        elif self.mode == 2:
+            if self.closed:   # 더블클릭 뒤 따라오는 놓기
+                self.closed = False
+                return
+            if e.button() == Qt.RightButton:
+                return self.close()
+            if not self.pts or self.pts[-1] != p:
+                self.pts.append(p)
+
+    def canvasDoubleClickEvent(self, e):
+        if self.mode == 2:
+            self.closed = True
+            self.close()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.pts, self.start = [], None
+            self.rb.reset(QgsWkbTypes.PolygonGeometry)
+            self.say('')
+        elif e.key() == Qt.Key_Backspace and self.pts:
+            self.pts.pop()
+            self.show(QgsGeometry.fromPolygonXY([self.pts]) if len(self.pts) > 2 else QgsGeometry())
+
+    def close(self):
+        pts = [p for i, p in enumerate(self.pts) if i == 0 or p != self.pts[i - 1]]
+        if len(pts) >= 3:
+            self.finish(QgsGeometry.fromPolygonXY([pts]))
+
+    def finish(self, g):
+        self.pts, self.start = [], None
+        self.rb.reset(QgsWkbTypes.PolygonGeometry)
+        self.done(g)
+
+    def deactivate(self):
+        self.rb.reset(QgsWkbTypes.PolygonGeometry)
+        super().deactivate()
+
+
+def seg(names, key, default=0):
+    """한 줄 버튼 묶음 (하나만 눌림) · 고른 번호는 설정에 저장"""
+    row, grp = QHBoxLayout(), QButtonGroup()
+    row.setSpacing(4)
+    for i, n in enumerate(names):
+        b = QPushButton(n)
+        b.setCheckable(True)
+        b.setChecked(i == int(api.setting(key, default)))
+        grp.addButton(b, i)
+        row.addWidget(b)
+    grp.buttonClicked.connect(lambda *_: api.set_setting(key, grp.checkedId()))
+    return row, grp
+
+
+class BizTab(QWidget):
+    def __init__(self, iface, logged_in):
+        super().__init__()
+        self.iface, self.logged_in = iface, logged_in
+        self.tool, self.res, self.n = None, None, 0
+        v = QVBoxLayout(self)
+        v.setContentsMargins(4, 6, 4, 4)
+        v.addWidget(self.lbl('범위'))
+        row, self.mode = seg([m[0] for m in MODES], 'bizmode')
+        self.mode.buttonClicked.connect(lambda *_: self.sync())
+        v.addLayout(row)
+        h = QHBoxLayout()
+        self.radius = QSpinBox()
+        self.radius.setRange(10, 3000)
+        self.radius.setSuffix(' m')
+        self.radius.setValue(int(api.setting('bizr', 300)))
+        self.radius.valueChanged.connect(lambda x: api.set_setting('bizr', x))
+        self.rlab = QLabel('반경')
+        h.addWidget(self.rlab)
+        h.addWidget(self.radius)
+        h.addStretch(1)
+        v.addLayout(h)
+        self.hint = QLabel()
+        self.hint.setObjectName('hint')
+        self.hint.setWordWrap(True)
+        v.addWidget(self.hint)
+        v.addWidget(self.lbl('대상'))
+        row, self.target = seg([t[0] for t in TARGETS], 'biztarget')
+        v.addLayout(row)
+        self.card = QLabel()
+        self.card.setObjectName('card')
+        self.card.setWordWrap(True)
+        self.card.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(self.card)
+        h = QHBoxLayout()
+        self.btns = []
+        for n in ('레이어 추가', '위치도', '엑셀'):
+            b = QPushButton(n)
+            b.clicked.connect(lambda _, n=n: self.act(n))
+            h.addWidget(b)
+            self.btns.append(b)
+        v.addLayout(h)
+        note = QLabel('내보낼 때 필지엔 토지 정보, 건물엔 건축물대장 + 그 필지 토지 정보를 붙임 (설정 탭 「제외 항목」은 빼고)')
+        note.setObjectName('hint')
+        note.setWordWrap(True)
+        v.addWidget(note)
+        v.addStretch(1)
+        self.go = QPushButton()
+        self.go.setObjectName('primary')
+        self.go.clicked.connect(self.start)
+        v.addWidget(self.go)
+        self.show_res()
+        self.sync()
+
+    @staticmethod
+    def lbl(t):
+        x = QLabel(t)
+        x.setObjectName('lbl')
+        return x
+
+    def sync(self):
+        m = self.mode.checkedId()
+        self.radius.setVisible(m == 0)
+        self.rlab.setVisible(m == 0)
+        self.hint.setText(HINTS[m] + ('' if m == 0 or self.logged_in() else ' · 로그인(무료 회원) 필요'))
+        self.go.setText(MODES[m][1])
+
+    def msg(self, t, level=Qgis.Warning):
+        self.iface.messageBar().pushMessage('좌표랩', t, level, 6)
+
+    def start(self):
+        m = self.mode.checkedId()
+        if m and not self.logged_in():
+            return self.msg('사각형 · 다각형 · 선택 객체는 로그인(무료 회원) 필요 · 설정 탭에 API 키 입력 · 반경은 누구나')
+        canvas = self.iface.mapCanvas()
+        if m == 3:
+            lyr = self.iface.activeLayer()
+            if not isinstance(lyr, QgsVectorLayer) or lyr.geometryType() != QgsWkbTypes.PolygonGeometry or not lyr.selectedFeatureCount():
+                return self.msg('폴리곤 레이어에서 객체를 먼저 고르세요 (레이어 패널에서 그 레이어 선택)')
+            g = QgsGeometry.unaryUnion([f.geometry() for f in lyr.selectedFeatures()])
+            return self.run(g, lyr.crs())
+        self.tool = Draw(canvas, m, lambda g: self.run(g, canvas.mapSettings().destinationCrs()),
+                         lambda t: self.iface.statusBarIface().showMessage(f'좌표랩 · {t}' if t else ''))
+        canvas.setMapTool(self.tool)
+        self.msg(HINTS[m], Qgis.Info)
+
+    def run(self, g, crs):
+        g = QgsGeometry(g)
+        g.transform(QgsCoordinateTransform(crs, UTMK, QgsProject.instance()))
+        if g.type() == QgsWkbTypes.PointGeometry:   # 반경 → 64각형
+            c, r = g.asPoint(), self.radius.value()
+            g = QgsGeometry.fromPolygonXY([[QgsPointXY(c.x() + r * math.cos(a * math.pi / 32), c.y() + r * math.sin(a * math.pi / 32)) for a in range(64)]])
+        elif not g.isGeosValid():
+            g = g.makeValid()
+        kinds = TARGETS[self.target.checkedId()][1]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            got, cut = fetch(kinds, rings(g))   # ponytail: 화면이 몇 초 멈춤 (보통 1~3초) · 길어지면 QgsTask 로
+            lands, note = land([it.get('pnu') for k in kinds for it in got[k]])
+        except (ValueError, api.ApiError) as e:
+            return self.msg(f'사업지 분석 · {e}')
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.n += 1
+        name = f'좌표랩_사업지 {self.n}'
+        lyrs = [layer(k, got[k], lands, f"{name} · {'건물' if k == 'buildings' else '필지'}") for k in kinds]
+        self.res = dict(name=name, g=g, layers=lyrs, range=outline(g, f'{name} · 범위'), lands=lands, got=got, added=False)
+        self.show_res(cut, note)
+        if note:
+            self.msg(note)
+
+    def show_res(self, cut=False, note=''):
+        r = self.res
+        for b in self.btns:
+            b.setEnabled(bool(r))
+        if not r:
+            return self.card.setText('<span style="color:#6b7380">범위를 고르고 아래 버튼을 누르세요. 결과 레이어 · 엑셀에는 토지 · 건물 추가 데이터가 붙습니다</span>')
+        a = r['g'].area()
+        b, p = r['got'].get('buildings'), r['got'].get('parcels')
+        sub = []
+        if b is not None:
+            sub.append(f"건물 {len(b):,}동 · 연면적 {sum(float(x.get('gfa') or 0) for x in b):,.0f}㎡")
+        if p is not None:
+            sub.append(f'필지 {len(p):,}필지')
+        uses = {}
+        for x in r['lands'].values():
+            uses[x.get('use') or '(없음)'] = uses.get(x.get('use') or '(없음)', 0) + 1
+        prices = [x['price'] for x in r['lands'].values() if x.get('price')]
+        chips = ''.join(f"<span style='background-color:#f3edff;color:#6d28d9'>&nbsp;{k} {n}&nbsp;</span> " for k, n in sorted(uses.items(), key=lambda kv: -kv[1])[:3])
+        if prices:
+            chips += f"<span style='background-color:#eef4ff;color:#1d5fbf'>&nbsp;평균 {sum(prices) / len(prices):,.0f}원/㎡&nbsp;</span>"
+        self.card.setText(f"<b style='font-size:13px'>{r['name'].split('_')[-1]} · {a:,.0f}㎡ ({a / PY:,.0f}평)</b><br>"
+                          f"<span style='color:#6b7380'>{' · '.join(sub)}{' · 상한 초과로 일부만' if cut else ''}</span><br>{chips}"
+                          + (f"<br><span style='color:#b45309'>{note}</span>" if note else ''))
+
+    def add(self):
+        r = self.res
+        if not r['added']:
+            prj = QgsProject.instance()
+            grp = prj.layerTreeRoot().insertGroup(0, r['name'])
+            for lyr in [r['range']] + r['layers']:
+                prj.addMapLayer(lyr, False)
+                grp.addLayer(lyr)
+            r['added'] = True
+            canvas = self.iface.mapCanvas()
+            canvas.setExtent(QgsCoordinateTransform(UTMK, canvas.mapSettings().destinationCrs(), prj).transformBoundingBox(r['g'].boundingBox().buffered(30)))
+            canvas.refresh()
+
+    def act(self, name):
+        r = self.res
+        if not r:
+            return
+        if name == '레이어 추가':
+            return self.add()
+        if not self.logged_in():
+            return self.msg(f'{name} · 로그인(무료 회원) 필요 · 설정 탭에 API 키 입력')
+        if name == '위치도':
+            self.add()
+            import processing
+            return processing.execAlgorithmDialog('coordlab:capture', {'INPUT': r['range'].id()})
+        d = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation) or os.path.expanduser('~')
+        path, _ = QFileDialog.getSaveFileName(self, '엑셀 저장', os.path.join(d, f"{r['name']}_{datetime.now():%Y%m%d}.xlsx"), 'Excel (*.xlsx)')
+        if not path:
+            return
+        try:
+            save_xlsx(path, r['layers'], r['lands'])
+        except OSError as e:
+            return QMessageBox.warning(self, '좌표랩', f'저장 실패 · {e}\n(엑셀에서 열려 있으면 닫고 다시)')
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))

@@ -1,4 +1,4 @@
-"""프로세싱 툴박스 「좌표랩」: 1 주소 → 좌표 · 2 좌표 → 주소 · 3 위치도 일괄 출력 (사업지 · 토지 정보 · 경계는 패널로)"""
+"""프로세싱 툴박스 「좌표랩」: 1 주소 → 좌표 · 2 좌표 → 주소 · 3 객체마다 지도 이미지 저장 (위치도) (사업지 · 토지 정보 · 경계는 패널로)"""
 import math
 import os
 import re
@@ -273,7 +273,7 @@ class Capture(Base):
         return 'capture'
 
     def displayName(self):
-        return '3. 위치도 일괄 출력'
+        return '3. 객체마다 지도 이미지 저장 (위치도)'
 
     def shortHelpString(self):
         return ('입력: 레이어 (선택한 객체만 가능)\n'

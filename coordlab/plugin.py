@@ -1,21 +1,20 @@
-"""좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 좌표랩 패널 (좌표 검색 · 사업지 · 설정) · 화면 캡처 · 엑셀 끌어 놓기"""
-import codecs
+"""좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 좌표랩 패널 (좌표 검색 · 지오코딩 · 사업지 · 설정) · 화면 캡처 · 엑셀 끌어 놓기"""
 import html
 import os
 import re
 from datetime import datetime
 
-from qgis.core import (NULL, Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsDataProvider, QgsFeature, QgsField, QgsGeometry,
+from qgis.core import (NULL, Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsField, QgsGeometry,
                        QgsLocatorFilter, QgsLocatorResult, QgsMapRendererParallelJob, QgsMapSettings, QgsMarkerSymbol, QgsPalLayerSettings, QgsPointXY, QgsProject,
                        QgsRasterLayer, QgsRectangle, QgsSingleSymbolRenderer, QgsTextFormat, QgsVectorLayer, QgsVectorLayerSimpleLabeling, QgsWkbTypes)
-from qgis.gui import QgsCustomDropHandler, QgsMapToolEmitPoint, QgsProjectionSelectionWidget, QgsRubberBand
+from qgis.gui import QgsCustomDropHandler, QgsMapToolEmitPoint, QgsRubberBand
 from qgis.PyQt.QtCore import QEventLoop, QPoint, Qt, QTimer, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPixmap
 from qgis.PyQt.QtWidgets import (QAbstractItemView, QAction, QActionGroup, QApplication, QCheckBox, QDockWidget, QFormLayout, QHBoxLayout,
-                                 QFrame, QHeaderView, QInputDialog, QLabel, QLineEdit, QFileDialog, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+                                 QFrame, QHeaderView, QLabel, QLineEdit, QFileDialog, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
                                  QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
-from . import api, biz, bounds, xlsx
+from . import api, biz, bounds, geo, xlsx
 from .algs import Capture, Provider
 from .biz import release
 
@@ -126,54 +125,20 @@ def snap_menu(parent):
     return m
 
 
-def addr_field(lyr):
-    """주소 열 고르기: 이름(주소 · 소재지 …) → 없으면 값이 주소처럼 생긴 열"""
-    names = [f.name() for f in lyr.fields() if f.type() == QVariant.String] or lyr.fields().names()
-    for kw in ('주소', '소재지', 'address', 'addr', '지번', '위치'):
-        hit = next((n for n in names if kw in n.lower()), None)
-        if hit:
-            return hit
-    rows = [f for _, f in zip(range(30), lyr.getFeatures())]
-    pat = re.compile(r'(시|군|구|동|읍|면|리|로|길)\s*\d')
-    return max(names, key=lambda n: sum(bool(pat.search(str(f[n] or ''))) for f in rows), default='')
-
-
-def geocode_file(iface, path):
-    """끌어 놓은 엑셀 · CSV → 레이어로 열고 「1. 주소 → 좌표」 창 (주소 열 미리 골라 둠)"""
-    name = os.path.splitext(os.path.basename(path))[0]
-    lyr = QgsVectorLayer(path, name, 'ogr')
-    if not lyr.isValid():
-        return iface.messageBar().pushMessage('좌표랩', f'파일 열기 실패 · {os.path.basename(path)}', Qgis.Warning, 5)
-    subs = [x.split(QgsDataProvider.sublayerSeparator())[1] for x in lyr.dataProvider().subLayers()]
-    if len(subs) > 1:
-        sheet, ok = QInputDialog.getItem(iface.mainWindow(), '좌표랩 · 엑셀 → 좌표', '시트', subs, 0, False)
-        if not ok:
-            return
-        lyr = QgsVectorLayer(f'{path}|layername={sheet}', f'{name} · {sheet}', 'ogr')
-    if path.lower().endswith('.csv'):   # 한글 CSV 는 CP949 가 많음
-        try:
-            codecs.getincrementaldecoder('utf-8')().decode(open(path, 'rb').read(65536))
-        except UnicodeDecodeError:
-            lyr.setProviderEncoding('CP949')
-    QgsProject.instance().addMapLayer(lyr)
-    import processing
-    processing.execAlgorithmDialog('coordlab:geocode', {'INPUT': lyr.id(), 'FIELD': addr_field(lyr)})
-
-
 class Drop(QgsCustomDropHandler):
-    """지도 · 레이어 패널에 .xlsx · .xls · .csv 를 끌어 놓으면 → 주소 변환 창 (설정 탭에서 끄면 QGIS 원래대로)"""
+    """지도 · 레이어 패널에 .xlsx · .xls · .csv 를 끌어 놓으면 → 패널 [지오코딩] 탭에서 열기"""
 
-    def __init__(self, iface):
+    def __init__(self, take):
         super().__init__()
-        self.iface = iface
+        self.take = take
 
     def customUriProviderKey(self):
         return 'coordlab'
 
     def handleFileDrop(self, path):
-        if api.setting('drop', 'true') == 'false' or os.path.splitext(path)[1].lower() not in ('.xlsx', '.xls', '.csv'):
+        if os.path.splitext(path)[1].lower() not in geo.EXT:
             return False
-        QTimer.singleShot(0, lambda: geocode_file(self.iface, path))
+        QTimer.singleShot(0, lambda: self.take(path))
         return True
 
 
@@ -347,6 +312,8 @@ QLabel#plan{color:#4a5260;font-size:11px}
 QLabel#lbl{color:#6b7380;font-size:11px;font-weight:600;margin-top:4px}
 QLabel#hint{color:#6b7380}
 QLabel#sub{color:#6b7380;font-size:11px;margin-left:36px}
+QFrame#drop{background:#fbfcfe;border:2px dashed #b9c4d4;border-radius:10px}
+QFrame#drop[on="true"]{background:#eef4ff;border-color:#1d5fbf}
 QLabel#card{background:#fff;border:1px solid #e1e5ea;border-radius:8px;padding:9px}
 QFrame#cardf{background:#fff;border:1px solid #e1e5ea;border-radius:8px}
 QFrame#seg{background:#e9ecf0;border-radius:8px}
@@ -431,43 +398,28 @@ class SettingsBox(QWidget):
         self.used.setWordWrap(True)
         f.addRow('요금제', self.used)
         v.addWidget(lbl('사업지 내보내기'))
-        for k, t, d in (('bizland', '필지에 토지 정보 붙이기', '용도지역 · 지목 · 면적 · 공시지가 · 5년 추이 · 이용 · 도로 · 지형 · 소유 구분 (건물엔 그 필지 것)'),
-                        ('bizbld', '건물에 건축물대장 붙이기', '용도 · 구조 · 연면적 · 건폐율 · 용적률 · 층수 · 높이 · 세대 · 주차 · 사용승인일')):
-            v.addWidget(self.switch(t, k, 'true'))
-            v.addWidget(lbl(d, 'sub'))
-        v.addWidget(lbl('저장 폴더'))
+        for k, t, d in (('bizland', '필지 · 건물에 토지 정보', '용도지역 · 지목 · 면적 · 공시지가 · 5년 추이 · 이용 · 도로 · 지형 · 소유 구분 (건물엔 그 필지 것)'),
+                        ('bizbld', '건물에 건축물대장', '용도 · 구조 · 연면적 · 건폐율 · 용적률 · 층수 · 높이 · 세대 · 주차 · 사용승인일')):
+            c = self.switch(t, k, 'true')
+            c.setToolTip(d)
+            v.addWidget(c)
+        v.addWidget(lbl('저장 폴더 · 캡처 · 위치도 이미지 · 엑셀'))
         h = QHBoxLayout()
-        self.folder = QLineEdit(api.setting('folder'))
-        self.folder.setPlaceholderText(api.DL)
-        self.folder.setToolTip(api.DL)
-        self.folder.editingFinished.connect(lambda: api.set_setting('folder', self.folder.text().strip()))
+        self.folder = QLabel()
+        self.folder.setToolTip('비워 두면 다운로드 폴더 안 「coordlab capture」')
         h.addWidget(self.folder, 1)
-        b = QPushButton('바꾸기')
+        b = QPushButton('변경')
         b.clicked.connect(self.pick_folder)
+        h.addWidget(b)
+        b = QPushButton('기본')
+        b.setToolTip('다운로드 › coordlab capture 로 되돌리기')
+        b.clicked.connect(lambda: (api.set_setting('folder', ''), self.show_folder()))
         h.addWidget(b)
         b = QPushButton('열기')
         b.clicked.connect(lambda: (os.makedirs(api.folder(), exist_ok=True), QDesktopServices.openUrl(QUrl.fromLocalFile(api.folder()))))
         h.addWidget(b)
         v.addLayout(h)
-        v.addWidget(lbl('화면 캡처 · 위치도 · 엑셀 저장에 씀. 비워 두면 다운로드 폴더 안 「coordlab capture」 폴더에 저장', 'hint'))
-        v.addWidget(lbl('기본값'))
-        f = QFormLayout()
-        v.addLayout(f)
-        self.crs = QgsProjectionSelectionWidget()
-        self.crs.setCrs(QgsCoordinateReferenceSystem(api.setting('crs', 'EPSG:4326')))
-        self.crs.crsChanged.connect(lambda c: api.set_setting('crs', c.authid() or 'EPSG:4326'))
-        self.crs.setToolTip('처리 도구 결과의 기본 좌표계')
-        f.addRow('좌표계', self.crs)
-        self.radius = QSpinBox()
-        self.radius.setRange(1, 5000)
-        self.radius.setSuffix(' m')
-        self.radius.setValue(int(api.setting('radius', 300)))
-        self.radius.valueChanged.connect(lambda v: api.set_setting('radius', v))
-        self.radius.setToolTip('식별: 건물 위가 아니면 이 반경 안 가장 가까운 건물 주소 (없으면 실패)')
-        f.addRow('검색 반경', self.radius)
-        v.addWidget(self.switch('엑셀 · CSV 끌어 놓기 → 주소 변환 창', 'drop', 'true'))
-        self.snap = self.switch('빼 둔 패널을 옮길 때 QGIS 가장자리에 붙이기', 'docksnap', 'false')
-        v.addWidget(self.snap)
+        self.show_folder()
         v.addStretch(1)
         links = QLabel(f'<a href="{api.SITE}/">내 계정</a> · <a href="{api.SITE}/help.html#qgis">도움말</a> · <a href="mailto:reducelab@naver.com">문의</a>'
                        f'<span style="color:#888"> · v{VERSION}</span>')
@@ -491,8 +443,14 @@ class SettingsBox(QWidget):
     def pick_folder(self):
         d = QFileDialog.getExistingDirectory(self, '좌표랩 · 저장 폴더', api.folder())
         if d:
-            self.folder.setText(d)
             api.set_setting('folder', d)
+            self.show_folder()
+
+    def show_folder(self):
+        d = api.setting('folder')
+        t = d or '다운로드 › coordlab capture <span style="color:#6b7380">(기본)</span>'
+        self.folder.setText(self.fontMetrics().elidedText(d, Qt.ElideMiddle, 210) if d else t)
+        self.folder.setToolTip(d or api.DL)
 
     def logged_in(self):
         return bool(self.lic.get('key'))
@@ -568,7 +526,7 @@ class Panel(QDockWidget):
         self.dockb.clicked.connect(self.toggle_float)
         h.addWidget(self.dockb)
         v.addLayout(h)
-        box, self.tabgrp = biz.seg(['좌표 검색', '사업지', '설정'])
+        box, self.tabgrp = biz.seg(['좌표 검색', '지오코딩', '사업지', '설정'])
         self.tabgrp.buttonClicked.connect(lambda *_: self.goto(self.tabgrp.checkedId()))
         v.addWidget(box)
         self.stack = QStackedWidget()
@@ -654,12 +612,14 @@ class Panel(QDockWidget):
             h.addWidget(b)
         pv.addLayout(h)
         self.stack.addWidget(page)
+        self.geo = geo.GeoTab(iface)
+        self.geo.after = self.settings.check
+        self.stack.addWidget(scroll(self.geo))
         self.biz = biz.BizTab(iface, self.settings.logged_in)
         self.biz.after = self.settings.check
         self.stack.addWidget(scroll(self.biz))   # 패널이 낮아도 눌리지 않게 스크롤
         self.stack.addWidget(scroll(self.settings))
         self.settings.on_plan = self.on_plan
-        self.settings.snap.toggled.connect(lambda *_: self.floated(self.isFloating()))
         self.topLevelChanged.connect(self.floated)
         self.visibilityChanged.connect(lambda on: on or self.release())
         self.floated(self.isFloating())
@@ -670,10 +630,10 @@ class Panel(QDockWidget):
         self.refresh()
 
     def release(self, keep=-1):
-        """지도 도구 끄기 (손 커서로) · keep: 지금 탭 도구는 둠 (0 좌표 검색 · 1 사업지)"""
+        """지도 도구 끄기 (손 커서로) · keep: 지금 탭 도구는 둠 (0 좌표 검색 · 2 사업지)"""
         if keep != 0:
             release(self.iface, self.tool)
-        if keep != 1:
+        if keep != 2:
             release(self.iface, self.biz.tool)
 
     def goto(self, i):
@@ -689,8 +649,8 @@ class Panel(QDockWidget):
             self.setFloating(True)
 
     def floated(self, on):
-        """빼 둔 패널은 옮겨도 가장자리에 붙지 않게 (설정에서 켜면 붙음)"""
-        self.setAllowedAreas(Qt.NoDockWidgetArea if on and api.setting('docksnap', 'false') != 'true' else Qt.AllDockWidgetAreas)
+        """빼 둔 패널은 옮겨도 가장자리에 붙지 않게 (되돌리기는 [넣기])"""
+        self.setAllowedAreas(Qt.NoDockWidgetArea if on else Qt.AllDockWidgetAreas)
         self.dockb.setIcon(dock_icon(on))
         self.dockb.setToolTip('패널 넣기 (원래 자리로)' if on else '패널 빼기 (따로 떠 있는 창으로)')
 
@@ -1050,18 +1010,25 @@ class CoordLab:
         self.action = self.panel.toggleViewAction()   # 도구 모음에는 이 아이콘 하나만 (누르면 패널 열고 닫기)
         self.action.setIcon(QIcon(ICON))
         self.action.setText('좌표랩 패널')
-        self.action.setToolTip('좌표랩 · 좌표 검색 · 사업지 · 설정')
+        self.action.setToolTip('좌표랩 · 좌표 검색 · 지오코딩 · 사업지 · 설정')
         self.iface.addPluginToMenu('좌표랩', self.action)
         self.iface.addPluginToMenu('좌표랩', self.pick)
         self.bar = self.iface.addToolBar('좌표랩')
         self.bar.setObjectName('CoordLabToolbar')
         self.bar.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self.bar.addAction(self.action)
-        self.drop = Drop(self.iface)
+        self.drop = Drop(self.open_file)
         self.iface.registerCustomDropHandler(self.drop)
         self.help = QAction('도움말', win)
         self.help.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(api.SITE + '/help.html#qgis')))
         self.iface.addPluginToMenu('좌표랩', self.help)
+
+    def open_file(self, path):
+        """지도에 끌어 놓은 엑셀 · CSV → 패널 [지오코딩] 탭"""
+        self.panel.show()
+        self.panel.raise_()
+        self.panel.goto(1)
+        self.panel.geo.load(path)
 
     def unload(self):
         QgsApplication.processingRegistry().removeProvider(self.provider)

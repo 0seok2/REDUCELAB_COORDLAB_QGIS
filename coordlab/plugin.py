@@ -26,7 +26,7 @@ BASEMAPS = [('브이월드 기본', [('Base', 'png', 19)]), ('브이월드 위�
             ('브이월드 야간', [('midnight', 'png', 18)]), ('OpenStreetMap', [('https://tile.openstreetmap.org/{z}/{x}/{y}.png', '', 19)])]
 SWATCH = ['#f2efe6', '#4c5a3c', '#4c5a3c', '#d9d9d9', '#1c2533', '#eae6dc']   # 배경지도 메뉴 색 견본
 BASE = 'coordlab_base'
-SEUM = 'https://www.eais.go.kr/'   # 세움터 (건축물대장 발급 · 로그인 필요 · 주소로 바로 여는 주소가 없어 첫 화면)
+SEUM = 'https://www.eais.go.kr/moct/bci/aza01/BCIAZA01F02?returnUrl=%2Fbci%2FBCIAAA02L01'   # 세움터 건축물대장 발급 (회원 로그인 · 비회원 발급 · 주소로 바로 여는 주소는 없음)
 
 
 def in_korea(lat, lon):
@@ -939,10 +939,10 @@ class Panel(QDockWidget):
             self.iface.messageBar().pushMessage('좌표랩', '복사됨', Qgis.Success, 2)
         elif name == '확대':
             zoom_to(self.iface, lon, lat)
-        elif name == '세움터':   # 주소를 복사해 두고 세움터 첫 화면 (로그인 · 주소 검색은 세움터에서)
+        elif name == '세움터':   # 주소를 복사해 두고 세움터 건축물대장 발급 화면 (로그인 · 비회원 선택 뒤 주소 검색에 붙여 넣기)
             QApplication.clipboard().setText(val(f, '도로명주소') or val(f, '지번'))
             QDesktopServices.openUrl(QUrl(SEUM))
-            self.iface.messageBar().pushMessage('좌표랩', '세움터를 열고 주소를 복사했어요 · 로그인 뒤 건축물대장 열람 · 발급에 붙여 넣기', Qgis.Info, 6)
+            self.iface.messageBar().pushMessage('좌표랩', '세움터 건축물대장 발급 화면을 열고 주소를 복사했어요 · 로그인(또는 비회원) 뒤 주소 검색에 Ctrl+V', Qgis.Info, 6)
         elif name == '로드뷰':
             QDesktopServices.openUrl(QUrl(f'https://map.kakao.com/link/roadview/{lat},{lon}' if in_korea(lat, lon) else
                                           f'https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat},{lon}'))   # 국외 = 구글 스트리트뷰

@@ -26,7 +26,7 @@ about=행정안전부 도로명주소 자료로 건물 단위 좌표를 찾는 �
     
     [개인정보]
     • 주소 · 좌표 글자만 좌표랩 서버(geocoding.anytoolbox.co.kr)로 전송, 변환 후 저장 안 함
-version=0.12.2
+version=0.13.0
 author=REDUCELAB
 email=reducelab@naver.com
 homepage=https://geocoding.anytoolbox.co.kr/help.html#qgis
@@ -37,7 +37,8 @@ category=Vector
 icon=icon.png
 experimental=False
 hasProcessingProvider=yes
-changelog=0.12.2 [VWorld] 도형 · 속성: 범위를 지금 화면 · 시군구로 골라 받음. 화면에 걸친 시군구를 하나씩 나눠 받기 · 1,000개 넘는 곳은 자동으로 칸을 나눠 빠짐없이 (시군구는 경계에 걸친 것만)
+changelog=0.13.0 [VWorld] 시도 · 시군구(전체 가능)를 고르고 레이어마다 [추가] → 그 지역 도형을 속성 레이어로 받아 그 지역으로 이동 · 받는 중 진행 막대 · 취소 · 여러 개는 차례로 · 용도지역은 세부 용도별 색 · [빼기]로 지움 (지도 이미지 방식은 없앰)
+    0.12.2 [VWorld] 도형 · 속성: 범위를 지금 화면 · 시군구로 골라 받음. 화면에 걸친 시군구를 하나씩 나눠 받기 · 1,000개 넘는 곳은 자동으로 칸을 나눠 빠짐없이 (시군구는 경계에 걸친 것만)
     0.12.1 [VWorld] 검색: 레이어 이름에서 먼저 찾음(묶음 이름 때문에 엉뚱한 레이어가 섞이던 것)
     0.12.0 [VWorld] 탭: VWorld 주제도 약 200종(용도지역 · 개발제한구역 · 지구단위계획 · 도시계획시설 · 보호구역 등 12개 묶음) 검색 → 지도 이미지 또는 지금 화면의 도형 · 속성 레이어 (VWorld 키 · 로그인 필요 없음)
     0.11.1 [세움터] 버튼이 건축물대장 발급 화면으로 바로 열림 (주소는 복사됨)

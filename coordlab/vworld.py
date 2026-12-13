@@ -68,8 +68,9 @@ class VwTab(QWidget):
         self.tree.blockSignals(True)
         self.tree.clear()
         groups = {}
+        by_title = any(q in r[1] for r in self.rows)   # 이름에서 먼저 찾고, 없을 때만 묶음 이름으로
         for name, title, grp in self.rows:
-            if q and q not in title and q not in grp:
+            if q and q not in (title if by_title else grp):
                 continue
             g = groups.get(grp)
             if g is None:

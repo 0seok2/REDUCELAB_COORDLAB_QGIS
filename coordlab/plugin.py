@@ -14,7 +14,7 @@ from qgis.PyQt.QtWidgets import (QAbstractItemView, QAction, QActionGroup, QAppl
                                  QFrame, QHeaderView, QLabel, QLineEdit, QFileDialog, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
                                  QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
-from . import api, biz, bounds, geo, xlsx
+from . import api, biz, bounds, geo, vworld, xlsx
 from .algs import Capture, Provider
 from .biz import release
 
@@ -526,7 +526,7 @@ class Panel(QDockWidget):
         self.dockb.clicked.connect(self.toggle_float)
         h.addWidget(self.dockb)
         v.addLayout(h)
-        box, self.tabgrp = biz.seg(['좌표 검색', '지오코딩', '사업지', '설정'])
+        box, self.tabgrp = biz.seg(['좌표 검색', '지오코딩', '사업지', 'VWorld', '설정'])
         self.tabgrp.buttonClicked.connect(lambda *_: self.goto(self.tabgrp.checkedId()))
         v.addWidget(box)
         self.stack = QStackedWidget()
@@ -618,6 +618,8 @@ class Panel(QDockWidget):
         self.biz = biz.BizTab(iface, self.settings.logged_in)
         self.biz.after = self.settings.check
         self.stack.addWidget(scroll(self.biz))   # 패널이 낮아도 눌리지 않게 스크롤
+        self.vw = vworld.VwTab(iface)
+        self.stack.addWidget(self.vw)
         self.stack.addWidget(scroll(self.settings))
         self.settings.on_plan = self.on_plan
         self.topLevelChanged.connect(self.floated)

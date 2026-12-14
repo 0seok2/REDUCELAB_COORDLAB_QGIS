@@ -6,7 +6,7 @@ import tempfile
 import time
 
 from osgeo import ogr
-from qgis.core import (Qgis, QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFillSymbol, QgsProject,
+from qgis.core import (Qgis, QgsCsException, QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFillSymbol, QgsProject,
                        QgsRectangle, QgsRendererCategory, QgsVectorLayer, QgsWkbTypes)
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QColor
@@ -85,7 +85,7 @@ class VwTab(QWidget):
         self.msg = QLabel('목록 받는 중 …')
         self.msg.setWordWrap(True)
         v.addWidget(self.msg)
-        QgsProject.instance().layersRemoved.connect(lambda *_: self.fill())   # 레이어를 지우면 [추가]로 돌아감
+        QgsProject.instance().layersRemoved.connect(self.fill)   # 레이어를 지우면 [추가]로 돌아감 · 플러그인을 끌 때 unload() 에서 끊음
         api.call_async('/api/vw/layers', None, self.got)
         api.call_async('/data/sgg.geojson', None, self.got_sgg)   # 시군구 경계 (한 번만)
 
@@ -110,9 +110,18 @@ class VwTab(QWidget):
         self.sd.blockSignals(False)
         self.fill_sg(sg=here and here['sg'])
 
+    def unload(self):
+        try:
+            QgsProject.instance().layersRemoved.disconnect(self.fill)
+        except TypeError:
+            pass
+
     def at_center(self):
         cv = self.iface.mapCanvas()
-        c = QgsCoordinateTransform(cv.mapSettings().destinationCrs(), WGS, QgsProject.instance()).transform(cv.extent().center())
+        try:
+            c = QgsCoordinateTransform(cv.mapSettings().destinationCrs(), WGS, QgsProject.instance()).transform(cv.extent().center())
+        except QgsCsException:
+            return None
         pt = ogr.CreateGeometryFromWkt(f'POINT ({c.x()} {c.y()})')
         return next((x for x in self.sgg if x['bb'][0] <= c.x() <= x['bb'][2] and x['bb'][1] <= c.y() <= x['bb'][3] and x['g'].Contains(pt)), None)
 
@@ -146,7 +155,7 @@ class VwTab(QWidget):
             self.msg.setText(f'목록을 받지 못했어요: {err}')
             return
         self.rows = data.get('layers') or []
-        self.msg.setText(f'VWorld 주제도 {len(self.rows)}종 · 자료: 공간정보 오픈플랫폼(VWorld)')
+        self.msg.setText('')
         self.fill()
 
     def state(self, code, rn):
@@ -267,7 +276,7 @@ class VwTab(QWidget):
                 (root.findGroup(GROUP) or root.insertGroup(0, GROUP)).insertLayer(0, lay)
                 self.made[(code, rn)] = lay.id()
             text = f'{title} · {rn}: 도형 {len(fs):,}개를 [{GROUP}] 그룹에 추가했어요'
-            self.msg.setText(text)
+            self.msg.setText('')
             self.iface.messageBar().pushMessage('좌표랩', text, level=Qgis.Success, duration=4)
         self.cur = None
         self.next()
@@ -276,10 +285,13 @@ class VwTab(QWidget):
 
 def inside(geo, regs):
     """도형이 고른 시군구 경계 안에 있나 (첫 꼭짓점 기준 · 경계에 걸친 것은 꼭짓점이 있는 쪽)"""
-    c = geo['coordinates']
-    while not isinstance(c[0], (int, float)):
-        c = c[0]
-    x, y = c[0], c[1]
+    try:
+        c = geo['coordinates']
+        while not isinstance(c[0], (int, float)):
+            c = c[0]
+        x, y = c[0], c[1]
+    except (KeyError, IndexError, TypeError):   # 도형 모음 · 빈 좌표
+        return False
     pt = ogr.CreateGeometryFromWkt(f'POINT ({x} {y})')
     return any(r['bb'][0] <= x <= r['bb'][2] and r['bb'][1] <= y <= r['bb'][3] and r['g'].Contains(pt) for r in regs)
 
@@ -342,4 +354,5 @@ def fetch(name, bb, done, prog):
             cell((x, y, min(e, x + .5), min(n, y + .5)), 0)
             y += .5
         x += .5
+    pump()   # 범위가 비어 칸이 하나도 없으면 바로 끝냄
     return st

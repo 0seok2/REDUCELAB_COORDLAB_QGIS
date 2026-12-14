@@ -208,11 +208,13 @@ class Search(QgsLocatorFilter):
             res.displayString = r.get('road_addr') or r.get('jibun_addr') or r.get('bld_nm') or ''
             res.description = ' · '.join(filter(None, [r.get('bld_nm'), r.get('jibun_addr') if r.get('road_addr') else '']))
             res.group = {'장소': '장소', '건물명': '건물명'}.get(r.get('group'), '주소')
-            res.userData = [r['lon'], r['lat'], r.get('cx') or r.get('x'), r.get('cy') or r.get('y')]   # cx · cy: 건물 가운데 (EPSG:5179)
+            d = [r['lon'], r['lat'], r.get('cx') or r.get('x'), r.get('cy') or r.get('y')]   # cx · cy: 건물 가운데 (EPSG:5179)
+            res.setUserData(d) if hasattr(res, 'setUserData') else setattr(res, 'userData', d)   # 3.18 부터 setUserData
             self.resultFetched.emit(res)
 
     def triggerResult(self, result):
-        lon, lat, cx, cy = (list(result.userData) + [None, None])[:4]
+        d = result.userData() if callable(result.userData) else result.userData
+        lon, lat, cx, cy = (list(d) + [None, None])[:4]
         zoom_to(self.iface, lon, lat)
         highlight(self.iface, *((cx, cy) if cx is not None else utmk(lon, lat)))   # 지번 · 주소 자리 필지 강조
 
@@ -334,6 +336,12 @@ QPushButton#primary:hover,QToolButton#primary:hover{background:#174c99}
 QPushButton#primary:disabled{background:#a9bfe0}
 QLineEdit{background:#fff;border:1px solid #c9d0da;border-radius:6px;padding:5px 7px}
 QLineEdit:focus{border-color:#1d5fbf}
+QComboBox{background:#fff;border:1px solid #c9d0da;border-radius:6px;padding:4px 8px;color:#1f2733;min-height:18px}
+QComboBox:hover,QComboBox:focus,QComboBox:on{border-color:#1d5fbf}
+QComboBox:disabled{color:#a0a7b1;background:#f1f2f4;border-color:#e4e7eb}
+QComboBox::drop-down{border:0;width:24px}
+QComboBox::down-arrow{image:url({CHEV});width:10px;height:6px}
+QComboBox QAbstractItemView{background:#fff;border:1px solid #d5dae1;border-radius:6px;padding:4px;outline:0;selection-background-color:#eef4ff;selection-color:#1d5fbf}
 QCheckBox#sw{spacing:8px;font-weight:600}
 QCheckBox#sw::indicator{width:28px;height:16px;image:url({OFF})}
 QCheckBox#sw::indicator:checked{image:url({ON})}
@@ -349,7 +357,7 @@ QMenu::item:disabled{color:#6b7380;font-weight:700}
 QMenu::item:disabled:selected{background:transparent}
 QMenu::separator{height:1px;background:#eceef2;margin:4px 2px}
 QMenu::icon{padding-left:6px}
-'''.replace('{ON}', os.path.join(os.path.dirname(__file__), 'sw_on.svg').replace(os.sep, '/')).replace('{OFF}', os.path.join(os.path.dirname(__file__), 'sw_off.svg').replace(os.sep, '/'))
+'''.replace('{ON}', os.path.join(os.path.dirname(__file__), 'sw_on.svg').replace(os.sep, '/')).replace('{CHEV}', os.path.join(os.path.dirname(__file__), 'chev.svg').replace(os.sep, '/')).replace('{OFF}', os.path.join(os.path.dirname(__file__), 'sw_off.svg').replace(os.sep, '/'))
 
 
 def lbl(t, name='lbl'):
@@ -406,6 +414,8 @@ class SettingsBox(QWidget):
         v.addWidget(lbl('저장 폴더 · 캡처 · 위치도 이미지 · 엑셀'))
         h = QHBoxLayout()
         self.folder = QLabel()
+        self.folder.setWordWrap(True)
+        self.folder.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)   # 긴 경로가 패널을 넓혀 처음 열 때 오른쪽이 잘리지 않게
         self.folder.setToolTip('비워 두면 다운로드 폴더 안 「coordlab capture」')
         h.addWidget(self.folder, 1)
         b = QPushButton('변경')
@@ -745,7 +755,7 @@ class Panel(QDockWidget):
 
     def layer(self, make=False):
         for lyr in QgsProject.instance().mapLayers().values():
-            if lyr.customProperty(TAG):
+            if lyr.customProperty(TAG) and lyr.providerType() == 'memory':   # 파일로 저장한 것(SHP 는 한글 칸 이름이 잘림)은 새로 만듦
                 i = lyr.fields().indexOf('찍은시각')   # 0.5.0 이하에서 만든 레이어
                 if i >= 0:
                     lyr.dataProvider().renameAttributes({i: '식별일시'})
@@ -868,7 +878,8 @@ class Panel(QDockWidget):
 
     def cur(self):
         lyr, fid = self.layer(), self.cur_fid()
-        return lyr.getFeature(fid) if lyr and fid is not None else None
+        f = lyr.getFeature(fid) if lyr and fid is not None else None
+        return f if f and f.isValid() else None   # 속성 테이블에서 지운 점
 
     def show_cur(self):
         f = self.cur()
@@ -1033,6 +1044,12 @@ class CoordLab:
         self.panel.geo.load(path)
 
     def unload(self):
+        try:
+            QgsProject.instance().layersRemoved.disconnect(self.panel.sync)
+            QgsProject.instance().readProject.disconnect(self.panel.sync)
+        except TypeError:
+            pass
+        self.panel.vw.unload()
         QgsApplication.processingRegistry().removeProvider(self.provider)
         self.iface.deregisterLocatorFilter(self.search)
         self.iface.removePluginMenu('좌표랩', self.action)

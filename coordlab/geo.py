@@ -1,4 +1,4 @@
-"""패널 [지오코딩] 탭: 엑셀 · CSV 끌어 놓기 → 주소 → 좌표 · 점 레이어 → 주소 (툴박스 1 · 2번을 뒤에서 돌림 · 끝나면 레이어 자동 추가)"""
+"""패널 [지오코딩] 화면: 엑셀 · CSV 끌어 놓기 → 주소 → 좌표 · 점 레이어 → 주소 (툴박스 1 · 2번을 뒤에서 돌림 · 끝나면 레이어 자동 추가)"""
 import codecs
 import os
 import re
@@ -135,7 +135,7 @@ class GeoTab(QWidget):
         bv.addWidget(self.go)
         self.box.hide()
         v.addWidget(self.box)
-        v.addWidget(label('지도 위에 끌어 놓아도 이 탭이 열려요. 성공한 건만 사용량에서 빠져요.'))
+        v.addWidget(label('지도 위에 끌어 놓아도 이 화면이 열려요. 성공한 건만 사용량에서 빠져요.'))
 
         v.addWidget(label('좌표 → 주소', 'lbl'))
         h = QHBoxLayout()

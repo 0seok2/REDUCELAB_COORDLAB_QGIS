@@ -1,4 +1,4 @@
-"""좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 좌표랩 패널 (좌표 검색 · 지오코딩 · 사업지 · 설정) · 화면 캡처 · 엑셀 끌어 놓기"""
+"""좌표랩 QGIS 플러그인: 프로세싱 도구 · 검색창(zl) · 좌표랩 패널 (왼쪽 아이콘 줄: 식별 · 레이어 · 분석 · 지오코딩 · 캡처 · 설정) · 화면 캡처 · 엑셀 끌어 놓기"""
 import html
 import os
 import re
@@ -8,9 +8,9 @@ from qgis.core import (NULL, Qgis, QgsApplication, QgsCoordinateReferenceSystem,
                        QgsLocatorFilter, QgsLocatorResult, QgsMapRendererParallelJob, QgsMapSettings, QgsMarkerSymbol, QgsPalLayerSettings, QgsPointXY, QgsProject,
                        QgsRasterLayer, QgsRectangle, QgsSingleSymbolRenderer, QgsTextFormat, QgsVectorLayer, QgsVectorLayerSimpleLabeling, QgsWkbTypes)
 from qgis.gui import QgsCustomDropHandler, QgsMapToolEmitPoint, QgsRubberBand
-from qgis.PyQt.QtCore import QEventLoop, QPoint, Qt, QTimer, QUrl, QVariant
+from qgis.PyQt.QtCore import QEventLoop, QPoint, QSize, Qt, QTimer, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPixmap
-from qgis.PyQt.QtWidgets import (QAbstractItemView, QAction, QActionGroup, QApplication, QCheckBox, QDockWidget, QFormLayout, QHBoxLayout,
+from qgis.PyQt.QtWidgets import (QAbstractItemView, QAction, QActionGroup, QApplication, QButtonGroup, QCheckBox, QDockWidget, QFormLayout, QHBoxLayout,
                                  QFrame, QHeaderView, QLabel, QLineEdit, QFileDialog, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
                                  QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
@@ -73,7 +73,7 @@ def boundary(iface, level):
 
 
 def snap(iface):
-    """[캡처] 지금 화면 그대로 → 고해상도 PNG · 클립보드 · 설정 탭 저장 폴더 (로그인 · 사용량 없음)"""
+    """[캡처] 지금 화면 그대로 → 고해상도 PNG · 클립보드 · [설정] 저장 폴더 (로그인 · 사용량 없음)"""
     canvas = iface.mapCanvas()
     ms = QgsMapSettings(canvas.mapSettings())
     k = int(api.setting('snapx', 2))
@@ -109,7 +109,7 @@ def snap(iface):
 def snap_menu(parent):
     """캡처 아이콘 오른쪽 클릭: 옵션 (바꾸는 즉시 저장)"""
     m = QMenu(parent)
-    for k, t in (('snapmarks', '축척 막대 · 방위표 · 날짜 넣기'), ('snapclip', '클립보드에 복사'), ('snapfile', '파일로도 저장 (설정 탭 「저장 폴더」)')):
+    for k, t in (('snapmarks', '축척 막대 · 방위표 · 날짜 넣기'), ('snapclip', '클립보드에 복사'), ('snapfile', '파일로도 저장 ([설정] 「저장 폴더」)')):
         a = m.addAction(t)
         a.setCheckable(True)
         a.setChecked(api.setting(k, 'true') != 'false')
@@ -126,7 +126,7 @@ def snap_menu(parent):
 
 
 class Drop(QgsCustomDropHandler):
-    """지도 · 레이어 패널에 .xlsx · .xls · .csv 를 끌어 놓으면 → 패널 [지오코딩] 탭에서 열기"""
+    """지도 · 레이어 패널에 .xlsx · .xls · .csv 를 끌어 놓으면 → 패널 [지오코딩] 화면에서 열기"""
 
     def __init__(self, take):
         super().__init__()
@@ -276,6 +276,27 @@ def scroll(w):
     return sa
 
 
+RAIL = {   # 왼쪽 아이콘 줄 그림 (24 칸 선 그림)
+    '식별': '<circle cx="12" cy="12" r="8"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
+    '레이어': '<path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/>',
+    '분석': '<circle cx="12" cy="12" r="8" stroke-dasharray="3 3"/><rect x="9" y="9" width="6" height="6"/>',
+    '지오코딩': '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+    '캡처': '<rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6l1.5-2.5h5L16 6"/><circle cx="12" cy="13" r="3.5"/>',
+    '설정': '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>'}
+PAGES = {0: '식별', 1: '지오코딩', 2: '분석', 3: '레이어', 4: '설정'}   # 쌓기 순서 → 제목
+
+
+def rail_icon(name):
+    """아이콘 줄 그림: 꺼짐 회색 · 켜짐 파랑"""
+    ic = QIcon()
+    for color, state in (('#4a5260', QIcon.Off), ('#1d5fbf', QIcon.On)):
+        pm = QPixmap()
+        pm.loadFromData(('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" '
+                         f'stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{RAIL[name]}</svg>').encode(), 'SVG')
+        ic.addPixmap(pm, QIcon.Normal, state)
+    return ic
+
+
 def swatch(c):
     pm = QPixmap(22, 14)
     pm.fill(QColor(c))
@@ -318,6 +339,11 @@ QFrame#drop{background:#fbfcfe;border:2px dashed #b9c4d4;border-radius:10px}
 QFrame#drop[on="true"]{background:#eef4ff;border-color:#1d5fbf}
 QLabel#card{background:#fff;border:1px solid #e1e5ea;border-radius:8px;padding:9px}
 QFrame#cardf{background:#fff;border:1px solid #e1e5ea;border-radius:8px}
+QFrame#rail{background:#eef0f3;border-right:1px solid #dde1e6}
+QFrame#rail QToolButton{border:0;border-radius:8px;padding:6px 0 5px;color:#4a5260;font-size:11px;font-weight:600;background:transparent}
+QFrame#rail QToolButton:hover{background:#e3e6eb}
+QFrame#rail QToolButton:checked{background:#fff;color:#1d5fbf}
+QLabel#head{font-weight:700;font-size:14px}
 QFrame#seg{background:#e9ecf0;border-radius:8px}
 QFrame#seg QPushButton{background:transparent;border:0;border-radius:6px;padding:6px 2px;color:#4a5260;font-weight:600}
 QFrame#seg QPushButton:hover{color:#1d5fbf}
@@ -380,7 +406,7 @@ class Num(QTableWidgetItem):
 
 
 class SettingsBox(QWidget):
-    """설정 탭: 바꾸는 즉시 저장 (확인 버튼 없음)"""
+    """[설정] 화면: 바꾸는 즉시 저장 (확인 버튼 없음)"""
 
     def __init__(self):
         super().__init__()
@@ -484,7 +510,7 @@ class SettingsBox(QWidget):
 
 
 class Panel(QDockWidget):
-    """「좌표랩」 패널: [주소 식별] · 식별 결과 표 · 설정 (식별 결과 = 「좌표랩_식별지점」 점 레이어)"""
+    """「좌표랩」 패널: 왼쪽 아이콘 줄 + 화면 (식별 · 레이어 · 분석 · 지오코딩 · 설정) (식별 결과 = 「좌표랩_식별지점」 점 레이어)"""
 
     def __init__(self, iface, pick):
         super().__init__('좌표랩', iface.mainWindow())
@@ -493,55 +519,68 @@ class Panel(QDockWidget):
         w = QWidget()
         w.setObjectName('zl')
         w.setStyleSheet(QSS)
-        v = QVBoxLayout(w)
-        v.setContentsMargins(8, 8, 8, 8)
-        v.setSpacing(6)
-        h = QHBoxLayout()   # 상단 바: 로고 · 좌표랩 · 요금제 · 잔여 · [캡처] [배경지도] [빼기]
-        logo = QLabel()
-        logo.setPixmap(QIcon(ICON).pixmap(18, 18))
-        h.addWidget(logo)
-        h.addWidget(lbl('좌표랩', 'title'))
-        self.chip = lbl('체험판', 'chip')
-        self.chip.setWordWrap(False)
-        h.addWidget(self.chip)
-        self.plan = QLabel()
-        self.plan.setObjectName('plan')
-        h.addWidget(self.plan)
-        h.addStretch(1)
-        cam = QToolButton()
-        cam.setObjectName('icon')
-        cam.setIcon(QgsApplication.getThemeIcon('/mActionSaveMapAsImage.svg'))
-        cam.setToolTip('지금 화면 캡처 → 클립보드 · 설정 탭 「저장 폴더」 (오른쪽 클릭: 옵션)')
+        root = QHBoxLayout(w)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        rail = QFrame()   # 왼쪽 아이콘 줄: 식별 · 레이어 · 분석 · 지오코딩 … 캡처 · 설정
+        rail.setObjectName('rail')
+        rail.setFixedWidth(60)
+        rv = QVBoxLayout(rail)
+        rv.setContentsMargins(5, 8, 5, 8)
+        rv.setSpacing(4)
+        self.tabgrp = QButtonGroup(self)
+
+        def rbtn(name, tip):
+            b = QToolButton()
+            b.setText(name)
+            b.setIcon(rail_icon(name))
+            b.setIconSize(QSize(20, 20))
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.setToolTip(tip)
+            rv.addWidget(b)
+            return b
+        for i, tip in ((0, '주소 · 좌표 검색 · 지도에서 식별 · 식별 결과'), (3, '배경지도 · 행정경계 · VWorld 주제도'),
+                       (2, '사업지 분석: 반경 · 사각형 · 다각형 안 건물 · 필지'), (1, '엑셀 · CSV 주소를 좌표로 한꺼번에')):
+            b = rbtn(PAGES[i], tip)
+            b.setCheckable(True)
+            self.tabgrp.addButton(b, i)
+        rv.addStretch(1)
+        cam = rbtn('캡처', '지금 화면 캡처 → 클립보드 · 저장 폴더 (오른쪽 클릭: 옵션)')
         cam.clicked.connect(lambda: snap(iface))
         cam.setContextMenuPolicy(Qt.CustomContextMenu)
         cam.customContextMenuRequested.connect(lambda pos: snap_menu(cam).exec_(cam.mapToGlobal(pos)))
-        h.addWidget(cam)
-        bm = QToolButton()
-        bm.setObjectName('icon')
-        bm.setIcon(QgsApplication.getThemeIcon('/mActionAddXyzLayer.svg'))
-        bm.setToolTip('배경지도 · 행정구역 경계 레이어 추가 (키 없이 · 누구나)')
-        bm.setPopupMode(QToolButton.InstantPopup)
-        m = QMenu(bm)
-        m.addAction('배경지도 · 누를 때마다 레이어 추가').setEnabled(False)
-        for i, (name, _) in enumerate(BASEMAPS):
-            m.addAction(swatch(SWATCH[i]), name, lambda i=i: basemap(iface, i))
-        m.addSeparator()
-        m.addAction('경계 · 지금 화면 범위만').setEnabled(False)
-        for i, (name, _) in enumerate(bounds.LEVELS):
-            m.addAction(name + ' 경계', lambda i=i: boundary(iface, i))
-        bm.setMenu(m)
-        h.addWidget(bm)
+        b = rbtn('설정', 'API 키 · 저장 폴더 · 내보내기')
+        b.setCheckable(True)
+        self.tabgrp.addButton(b, 4)
+        self.tabgrp.button(0).setChecked(True)
+        self.tabgrp.buttonClicked.connect(lambda *_: self.goto(self.tabgrp.checkedId()))
+        root.addWidget(rail)
+        body = QWidget()
+        root.addWidget(body, 1)
+        v = QVBoxLayout(body)
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(6)
+        h = QHBoxLayout()   # 위 줄: 지금 화면 이름 · 요금제 · 잔여 · [빼기]
+        self.head = lbl('식별', 'head')
+        self.head.setWordWrap(False)
+        h.addWidget(self.head)
+        self.chip = lbl('체험판', 'chip')
+        self.chip.setWordWrap(False)
+        h.addWidget(self.chip)
+        h.addStretch(1)
+        self.plan = QLabel()
+        self.plan.setObjectName('plan')
+        h.addWidget(self.plan)
         self.dockb = QToolButton()
         self.dockb.setObjectName('icon')
         self.dockb.clicked.connect(self.toggle_float)
         h.addWidget(self.dockb)
         v.addLayout(h)
-        box, self.tabgrp = biz.seg(['좌표 검색', '지오코딩', '사업지', 'VWorld', '설정'])
-        self.tabgrp.buttonClicked.connect(lambda *_: self.goto(self.tabgrp.checkedId()))
-        v.addWidget(box)
         self.stack = QStackedWidget()
         v.addWidget(self.stack, 1)
         self.settings = SettingsBox()
+        self.n = 0   # 식별한 점 수 (위 줄 제목에)
         self.tool = None   # 지도에서 식별 도구 (CoordLab 이 넣어 줌)
 
         page = QWidget()
@@ -628,8 +667,24 @@ class Panel(QDockWidget):
         self.biz = biz.BizTab(iface, self.settings.logged_in)
         self.biz.after = self.settings.check
         self.stack.addWidget(scroll(self.biz))   # 패널이 낮아도 눌리지 않게 스크롤
+        page = QWidget()   # 레이어: 배경지도 · 행정경계 (누구나) + VWorld 주제도
+        lv = QVBoxLayout(page)
+        lv.setContentsMargins(0, 4, 0, 0)
+        lv.addWidget(lbl('배경지도 · 행정경계'))
+        h = QHBoxLayout()
+        for name, items, fn in (('배경지도 추가', [n for n, _ in BASEMAPS], basemap), ('행정경계 추가', [n + ' 경계' for n, _ in bounds.LEVELS], boundary)):
+            b = QPushButton(name)
+            m = QMenu(b)
+            for i, n in enumerate(items):
+                m.addAction(swatch(SWATCH[i]) if fn is basemap else QIcon(), n, lambda i=i, fn=fn: fn(iface, i))
+            b.setMenu(m)
+            h.addWidget(b, 1)
+        lv.addLayout(h)
+        lv.addWidget(lbl('VWorld 주제도'))
         self.vw = vworld.VwTab(iface)
-        self.stack.addWidget(self.vw)
+        self.vw.layout().setContentsMargins(0, 0, 0, 0)
+        lv.addWidget(self.vw, 1)
+        self.stack.addWidget(page)
         self.stack.addWidget(scroll(self.settings))
         self.settings.on_plan = self.on_plan
         self.topLevelChanged.connect(self.floated)
@@ -642,7 +697,7 @@ class Panel(QDockWidget):
         self.refresh()
 
     def release(self, keep=-1):
-        """지도 도구 끄기 (손 커서로) · keep: 지금 탭 도구는 둠 (0 좌표 검색 · 2 사업지)"""
+        """지도 도구 끄기 (손 커서로) · keep: 지금 화면 도구는 둠 (0 식별 · 2 분석)"""
         if keep != 0:
             release(self.iface, self.tool)
         if keep != 2:
@@ -651,7 +706,8 @@ class Panel(QDockWidget):
     def goto(self, i):
         self.tabgrp.button(i).setChecked(True)
         self.stack.setCurrentIndex(i)
-        self.release(i)   # 다른 탭으로 가면 그 탭 도구는 끔
+        self.head.setText(PAGES[i] + (f' {self.n:,}' if i == 0 and self.n else ''))
+        self.release(i)   # 다른 화면으로 가면 그 화면 도구는 끔
 
     def toggle_float(self):
         if self.isFloating():
@@ -873,7 +929,9 @@ class Panel(QDockWidget):
             t.setCurrentCell(row, 1)
             t.scrollToItem(t.item(row, 0))
         t.blockSignals(False)
-        self.tabgrp.button(0).setText(f'좌표 검색 {len(feats)}' if feats else '좌표 검색')
+        self.n = len(feats)
+        if self.stack.currentIndex() == 0:
+            self.goto(0)
         self.show_cur()
 
     def cur(self):
@@ -902,7 +960,7 @@ class Panel(QDockWidget):
     def save_xlsx(self, lyr):
         """[엑셀 저장] (로그인): 식별 결과 전부 + 시트 「요약」(용도지역별 필지 수 · 면적 · 평균 공시지가)"""
         if not self.settings.logged_in():
-            return self.iface.messageBar().pushMessage('좌표랩', '엑셀 저장 · 로그인(무료 회원) 필요 · 설정 탭에 API 키 입력 · [전체 복사]는 누구나', Qgis.Warning, 5)
+            return self.iface.messageBar().pushMessage('좌표랩', '엑셀 저장 · 로그인(무료 회원) 필요 · [설정]에 API 키 입력 · [전체 복사]는 누구나', Qgis.Warning, 5)
         rows = sorted(lyr.getFeatures(), key=lambda x: x['번호'] or 0) if lyr else []
         if not rows:
             return
@@ -1023,7 +1081,7 @@ class CoordLab:
         self.action = self.panel.toggleViewAction()   # 도구 모음에는 이 아이콘 하나만 (누르면 패널 열고 닫기)
         self.action.setIcon(QIcon(ICON))
         self.action.setText('좌표랩 패널')
-        self.action.setToolTip('좌표랩 · 좌표 검색 · 지오코딩 · 사업지 · 설정')
+        self.action.setToolTip('좌표랩 · 식별 · 레이어 · 분석 · 지오코딩')
         self.iface.addPluginToMenu('좌표랩', self.action)
         self.iface.addPluginToMenu('좌표랩', self.pick)
         self.bar = self.iface.addToolBar('좌표랩')
@@ -1037,7 +1095,7 @@ class CoordLab:
         self.iface.addPluginToMenu('좌표랩', self.help)
 
     def open_file(self, path):
-        """지도에 끌어 놓은 엑셀 · CSV → 패널 [지오코딩] 탭"""
+        """지도에 끌어 놓은 엑셀 · CSV → 패널 [지오코딩] 화면"""
         self.panel.show()
         self.panel.raise_()
         self.panel.goto(1)

@@ -1,4 +1,4 @@
-"""패널 [VWorld] 탭: 시도 · 시군구를 고르고 VWorld 주제도(약 200종)를 [추가] → 그 지역 도형을 속성 레이어로 받아 그 지역으로 이동
+"""패널 [레이어] 화면의 VWorld 주제도: 시도 · 시군구를 고르고 VWorld 주제도(약 200종)를 [추가] → 그 지역 도형을 속성 레이어로 받아 그 지역으로 이동
 VWorld 키는 좌표랩 서버가 갖고 있어 서버를 거쳐 받음 (사용자 키 · 로그인 필요 없음)"""
 import json
 import os
@@ -167,8 +167,8 @@ class VwTab(QWidget):
 
     def fill(self, *_):
         rg = self.region()
-        self.tip.setText(f'{rg[0]} 도형을 속성과 함께 레이어로 추가해요 · 추가하면 그 지역으로 이동' if rg
-                         else '시도 · 시군구를 고르면 그 지역 도형을 레이어로 추가해요')
+        self.tip.setText('' if rg else '시도 · 시군구를 고르세요')
+        self.tip.setVisible(not rg)
         if self.rows is None or self.sgg is None:
             return
         q = self.q.text().strip()

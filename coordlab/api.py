@@ -28,7 +28,7 @@ DL = os.path.join(QStandardPaths.writableLocation(QStandardPaths.DownloadLocatio
 
 
 def folder():
-    """설정 탭 「저장 폴더」 (캡처 · 위치도 · 엑셀) · 비우면 다운로드 폴더 안 coordlab capture"""
+    """[설정] 「저장 폴더」 (캡처 · 위치도 · 엑셀) · 비우면 다운로드 폴더 안 coordlab capture"""
     return setting('folder') or DL
 
 

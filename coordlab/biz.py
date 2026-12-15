@@ -1,4 +1,4 @@
-"""패널 [사업지] 탭: 범위(반경 · 사각형 · 다각형 · 선택 객체) → 건물 또는 필지 + 토지 정보 → 레이어(자동) · 위치도 이미지 · 엑셀"""
+"""패널 [분석] 화면: 범위(반경 · 사각형 · 다각형 · 선택 객체) → 건물 또는 필지 + 토지 정보 → 레이어(자동) · 위치도 이미지 · 엑셀"""
 import math
 import os
 from datetime import datetime
@@ -37,7 +37,7 @@ PAL = ['#2f6bff', '#16a34a', '#d97706', '#7c3aed', '#0891b2', '#dc2626', '#65a30
 
 
 def excluded():
-    """설정 탭 스위치 「필지에 토지 정보 붙이기」 · 「건물에 건축물대장 붙이기」를 끄면 그 칸 전부 뺌 → {'L:용도지역', 'B:세대 · 주차', …}"""
+    """[설정] 스위치 「필지에 토지 정보 붙이기」 · 「건물에 건축물대장 붙이기」를 끄면 그 칸 전부 뺌 → {'L:용도지역', 'B:세대 · 주차', …}"""
     out = {'L:' + g for g in LAND_GROUPS} if api.setting('bizland', 'true') == 'false' else set()
     return out | ({'B:' + g for g in BLD_GROUPS} if api.setting('bizbld', 'true') == 'false' else set())
 
@@ -399,7 +399,7 @@ class BizTab(QWidget):
             h.addWidget(b)
             self.btns.append(b)
         v.addLayout(h)
-        note = QLabel('결과는 끝나면 바로 지도에 추가돼요. 필지엔 토지 정보, 건물엔 건축물대장 + 그 필지 토지 정보가 붙어요 (설정 탭에서 끔)')
+        note = QLabel('결과는 끝나면 바로 지도에 추가돼요. 필지엔 토지 정보, 건물엔 건축물대장 + 그 필지 토지 정보가 붙어요 ([설정]에서 끔)')
         note.setObjectName('hint')
         note.setWordWrap(True)
         v.addWidget(note)
@@ -428,7 +428,7 @@ class BizTab(QWidget):
             return self.msg('분석 중 · 끝나거나 [취소]한 뒤에 다시', Qgis.Info)
         m = self.mode.checkedId()
         if m and not self.logged_in():
-            return self.msg('사각형 · 다각형 · 선택 객체는 로그인(무료 회원) 필요 · 설정 탭에 API 키 입력 · 반경은 누구나')
+            return self.msg('사각형 · 다각형 · 선택 객체는 로그인(무료 회원) 필요 · [설정]에 API 키 입력 · 반경은 누구나')
         canvas = self.iface.mapCanvas()
         if m == 3:
             lyr = self.iface.activeLayer()
@@ -531,7 +531,7 @@ class BizTab(QWidget):
         if not r:
             return
         if not self.logged_in():
-            return self.msg(f'{name} · 로그인(무료 회원) 필요 · 설정 탭에 API 키 입력')
+            return self.msg(f'{name} · 로그인(무료 회원) 필요 · [설정]에 API 키 입력')
         if name == '위치도 이미지 저장':
             rng = QgsProject.instance().mapLayer(r['rid'])
             if rng is None:   # 범위 레이어를 지웠으면 다시 만들어 넣음

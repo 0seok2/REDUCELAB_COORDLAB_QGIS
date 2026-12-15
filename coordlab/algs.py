@@ -307,13 +307,13 @@ class Capture(Base):
 
     def processAlgorithm(self, params, context, feedback):
         if not api.setting('key').strip():
-            raise QgsProcessingException(f'API 키 필요 · 좌표랩 패널 › 설정 탭에 키 입력 (무료 회원 가능 · {api.SITE}/login.html?join)')
+            raise QgsProcessingException(f'API 키 필요 · 좌표랩 패널 › [설정]에 키 입력 (무료 회원 가능 · {api.SITE}/login.html?join)')
         try:
             lic = api.call('/api/license', feedback=feedback)
         except api.ApiError as e:
             raise QgsProcessingException(f'키 확인 실패 · {e}')
         if not lic.get('key'):
-            raise QgsProcessingException('API 키 확인 안 됨 · 좌표랩 패널 › 설정 탭에서 키 확인')
+            raise QgsProcessingException('API 키 확인 안 됨 · 좌표랩 패널 › [설정]에서 키 확인')
         src = self.parameterAsSource(params, 'INPUT', context)
         lyr = self.parameterAsVectorLayer(params, 'INPUT', context)
         fixed = self.parameterAsDouble(params, 'SCALE', context) if params.get('SCALE') not in (None, '') else 0

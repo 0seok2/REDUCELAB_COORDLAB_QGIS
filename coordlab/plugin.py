@@ -542,7 +542,7 @@ class Panel(QDockWidget):
         self.stack = QStackedWidget()
         v.addWidget(self.stack, 1)
         self.settings = SettingsBox()
-        self.tool = None   # 지도에서 찍기 도구 (CoordLab 이 넣어 줌)
+        self.tool = None   # 지도에서 식별 도구 (CoordLab 이 넣어 줌)
 
         page = QWidget()
         pv = QVBoxLayout(page)
@@ -561,12 +561,12 @@ class Panel(QDockWidget):
         h = QHBoxLayout()
         tb = QToolButton()
         tb.setObjectName('tool')
-        tb.setDefaultAction(pick)   # 메뉴의 [지도에서 찍기]와 같이 켜지고 꺼짐
+        tb.setDefaultAction(pick)   # 메뉴의 [지도에서 식별]와 같이 켜지고 꺼짐
         tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         tb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         h.addWidget(tb, 1)
         self.lookup = QCheckBox('주소')
-        self.lookup.setToolTip('끄면 지도에서 찍을 때 점 · 좌표 · 로드뷰만 (사용량 0, 키 불필요)')
+        self.lookup.setToolTip('끄면 지도에서 식별할 때 점 · 좌표 · 로드뷰만 (사용량 0, 키 불필요)')
         self.lookup.setChecked(api.setting('lookup', 'true') != 'false')
         self.lookup.toggled.connect(lambda on: api.set_setting('lookup', 'true' if on else 'false'))
         h.addWidget(self.lookup)
@@ -886,7 +886,7 @@ class Panel(QDockWidget):
         for b in self.btns:
             b.setEnabled(bool(f))
         if not f:
-            return self.card.setText('<span style="color:#6b7380">위 검색칸에 주소 · 지번 · 좌표를 넣거나 [지도에서 찍기] 후 지도를 누르세요</span>')
+            return self.card.setText('<span style="color:#6b7380">위 검색칸에 주소 · 지번 · 좌표를 넣거나 [지도에서 식별] 후 지도를 누르세요</span>')
         self.layer().selectByIds([f.id()])
         how = val(f, '찾은방식')
         kv = [('지번', short(val(f, '지번'))), ('건물명', val(f, '건물명')) if how != '오류' else ('오류', val(f, '건물명')),
@@ -976,7 +976,7 @@ class Panel(QDockWidget):
 
 
 class Pick(QgsMapToolEmitPoint):
-    """[지도에서 찍기]: 누르자마자 점을 찍고, 주소는 화면을 멈추지 않고 받아 와서 채움. 「주소」를 끄면 점만 (사용량 없음) · Esc 로 끔"""
+    """[지도에서 식별]: 누르자마자 점을 표시하고, 주소는 화면을 멈추지 않고 받아 와서 채움. 「주소」를 끄면 점만 (사용량 없음) · Esc 로 끔"""
 
     def __init__(self, iface, action):
         super().__init__(iface.mapCanvas())
@@ -1009,7 +1009,7 @@ class CoordLab:
         self.search = Search(self.iface)
         self.iface.registerLocatorFilter(self.search)
         win = self.iface.mainWindow()
-        self.pick = QAction(QIcon(PIN), '지도에서 찍기', win)
+        self.pick = QAction(QIcon(PIN), '지도에서 식별', win)
         self.pick.setCheckable(True)
         self.pick.setToolTip('지도 클릭 → 그 자리 주소 · 「좌표랩_식별지점」에 점 추가 (Esc 로 끔)')
         self.tool = Pick(self.iface, self.pick)

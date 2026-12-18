@@ -9,9 +9,10 @@ from qgis.gui import QgsMapLayerComboBox, QgsProjectionSelectionWidget
 from qgis.PyQt.QtCore import Qt, QVariant
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QProgressBar,
-                                 QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                                 QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import api
+from .biz import Radius
 
 EXT = ('.xlsx', '.xls', '.csv')
 
@@ -174,11 +175,7 @@ class GeoTab(QWidget):
         self.crs.crsChanged.connect(lambda c: api.set_setting('crs', c.authid() or 'EPSG:4326'))
         self.crs.setToolTip('주소 → 좌표 결과 레이어 좌표계')
         f.addRow('결과 좌표계', self.crs)
-        self.radius = QSpinBox()
-        self.radius.setRange(1, 5000)
-        self.radius.setSuffix(' m')
-        self.radius.setValue(int(api.setting('radius', 300)))
-        self.radius.valueChanged.connect(lambda x: api.set_setting('radius', x))
+        self.radius = Radius('radius', 1, 5000, (50, 100, 300, 500))
         self.radius.setToolTip('좌표 → 주소 · 좌표 검색: 건물 위가 아니면 이 반경 안 가장 가까운 건물 (없으면 실패)')
         f.addRow('검색 반경', self.radius)
         v.addLayout(f)

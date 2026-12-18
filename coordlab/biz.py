@@ -9,7 +9,7 @@ from qgis.core import (NULL, Qgis, QgsApplication, QgsCategorizedSymbolRenderer,
 from qgis.gui import QgsMapTool, QgsRubberBand
 from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QVariant
 from qgis.PyQt.QtGui import QColor, QDesktopServices
-from qgis.PyQt.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QSpinBox,
+from qgis.PyQt.QtWidgets import (QAbstractSpinBox, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QSpinBox,
                                  QVBoxLayout, QWidget)
 
 from . import api, xlsx
@@ -323,6 +323,41 @@ def seg(names, key=None, default=0):
     return box, grp
 
 
+class Radius(QWidget):
+    """반경 칸: 자주 쓰는 값 버튼 + 직접 입력 (m) · key 설정에 바로 저장 · value() · valueChanged 는 숫자칸 그대로"""
+
+    def __init__(self, key, lo, hi, presets=(100, 300, 500, 1000)):
+        super().__init__()
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(4)
+        self.box = QSpinBox()
+        self.box.setObjectName('num')
+        self.box.setRange(lo, hi)
+        self.box.setSuffix(' m')
+        self.box.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.box.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.box.setFixedWidth(70)
+        self.box.setValue(int(api.setting(key, 300)))
+        self.box.setToolTip(f'{lo:,} ~ {hi:,} m · 직접 입력')
+        self.chips = []
+        for x in presets:
+            b = QPushButton(f'{x:,}')
+            b.setObjectName('rchip')
+            b.setCheckable(True)
+            b.clicked.connect(lambda _, x=x: self.box.setValue(x))
+            h.addWidget(b, 1)
+            self.chips.append((b, x))
+        h.addWidget(self.box)
+        self.box.valueChanged.connect(lambda x: (api.set_setting(key, x), self.mark()))
+        self.valueChanged, self.value = self.box.valueChanged, self.box.value
+        self.mark()
+
+    def mark(self):
+        for b, x in self.chips:
+            b.setChecked(x == self.box.value())
+
+
 class BizTab(QWidget):
     def __init__(self, iface, logged_in):
         super().__init__()
@@ -336,15 +371,10 @@ class BizTab(QWidget):
         self.mode.buttonClicked.connect(lambda *_: self.sync())
         v.addWidget(row)
         h = QHBoxLayout()
-        self.radius = QSpinBox()
-        self.radius.setRange(10, 3000)
-        self.radius.setSuffix(' m')
-        self.radius.setValue(int(api.setting('bizr', 300)))
-        self.radius.valueChanged.connect(lambda x: api.set_setting('bizr', x))
+        self.radius = Radius('bizr', 10, 3000)
         self.rlab = QLabel('반경')
         h.addWidget(self.rlab)
-        h.addWidget(self.radius)
-        h.addStretch(1)
+        h.addWidget(self.radius, 1)
         v.addLayout(h)
         self.hint = QLabel()
         self.hint.setObjectName('hint')

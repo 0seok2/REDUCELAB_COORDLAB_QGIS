@@ -286,10 +286,10 @@ RAIL = {   # 왼쪽 아이콘 줄 그림 (24 칸 선 그림)
 PAGES = {0: '식별', 1: '지오코딩', 2: '분석', 3: '레이어', 4: '설정'}   # 쌓기 순서 → 제목
 
 
-def rail_icon(name):
-    """아이콘 줄 그림: 꺼짐 회색 · 켜짐 파랑"""
+def rail_icon(name, off='#4a5260'):
+    """아이콘 줄 그림: 꺼짐 회색(off) · 켜짐 파랑"""
     ic = QIcon()
-    for color, state in (('#4a5260', QIcon.Off), ('#1d5fbf', QIcon.On)):
+    for color, state in ((off, QIcon.Off), ('#1d5fbf', QIcon.On)):
         pm = QPixmap()
         pm.loadFromData(('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" '
                          f'stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{RAIL[name]}</svg>').encode(), 'SVG')
@@ -344,6 +344,12 @@ QFrame#rail QToolButton{border:0;border-radius:8px;padding:6px 0 5px;color:#4a52
 QFrame#rail QToolButton:hover{background:#e3e6eb}
 QFrame#rail QToolButton:checked{background:#fff;color:#1d5fbf}
 QLabel#head{font-weight:700;font-size:14px}
+QToolButton#go{background:#1d5fbf;color:#fff;border:1.5px solid #1d5fbf;border-radius:7px;padding:7px;font-weight:700}
+QToolButton#go:hover{background:#174c99;border-color:#174c99}
+QToolButton#go:checked{background:#eef4ff;color:#1d5fbf;border-color:#1d5fbf}
+QPushButton#rchip{padding:4px 2px}
+QSpinBox#num{background:#fff;border:1px solid #c9d0da;border-radius:6px;padding:4px 7px;font-weight:600}
+QSpinBox#num:focus{border-color:#1d5fbf}
 QFrame#seg{background:#e9ecf0;border-radius:8px}
 QFrame#seg QPushButton{background:transparent;border:0;border-radius:6px;padding:6px 2px;color:#4a5260;font-weight:600}
 QFrame#seg QPushButton:hover{color:#1d5fbf}
@@ -592,18 +598,22 @@ class Panel(QDockWidget):
         self.q.setClearButtonEnabled(True)
         self.q.returnPressed.connect(self.find)
         h.addWidget(self.q, 1)
-        b = QPushButton('검색')
-        b.setObjectName('primary')
+        b = QPushButton('검색')   # 파란 버튼은 [지도에서 식별 시작] 하나만
         b.clicked.connect(self.find)
         h.addWidget(b)
         pv.addLayout(h)
+        self.go = QToolButton()   # 꺼짐: 파란 [지도에서 식별 시작] · 켜짐: 옅은 파랑 「지도를 누르세요 · 끄기 Esc」 (메뉴의 [지도에서 식별]과 같이 켜지고 꺼짐)
+        self.go.setObjectName('go')
+        self.go.setCheckable(True)
+        self.go.setIcon(rail_icon('식별', '#ffffff'))
+        self.go.setIconSize(QSize(16, 16))
+        self.go.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.go.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.go.clicked.connect(lambda: pick.trigger())
+        pick.toggled.connect(self.go_ui)
+        self.go_ui(pick.isChecked())
+        pv.addWidget(self.go)
         h = QHBoxLayout()
-        tb = QToolButton()
-        tb.setObjectName('tool')
-        tb.setDefaultAction(pick)   # 메뉴의 [지도에서 식별]와 같이 켜지고 꺼짐
-        tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        tb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        h.addWidget(tb, 1)
         self.lookup = QCheckBox('주소')
         self.lookup.setToolTip('끄면 지도에서 식별할 때 점 · 좌표 · 로드뷰만 (사용량 0, 키 불필요)')
         self.lookup.setChecked(api.setting('lookup', 'true') != 'false')
@@ -614,6 +624,7 @@ class Panel(QDockWidget):
         self.land.setChecked(api.setting('land', 'false') == 'true')
         self.land.toggled.connect(lambda on: (api.set_setting('land', 'true' if on else 'false'), self.land_cols()))
         h.addWidget(self.land)
+        h.addStretch(1)
         pv.addLayout(h)
 
         self.card = QLabel()
@@ -695,6 +706,10 @@ class Panel(QDockWidget):
         QgsProject.instance().layersRemoved.connect(self.sync)   # 레이어를 지우거나 다른 프로젝트를 열면 목록도 맞춤
         QgsProject.instance().readProject.connect(self.sync)
         self.refresh()
+
+    def go_ui(self, on):
+        self.go.setChecked(on)
+        self.go.setText('지도를 누르세요 · 끄기 Esc' if on else '지도에서 식별 시작')
 
     def release(self, keep=-1):
         """지도 도구 끄기 (손 커서로) · keep: 지금 화면 도구는 둠 (0 식별 · 2 분석)"""
@@ -944,7 +959,7 @@ class Panel(QDockWidget):
         for b in self.btns:
             b.setEnabled(bool(f))
         if not f:
-            return self.card.setText('<span style="color:#6b7380">위 검색칸에 주소 · 지번 · 좌표를 넣거나 [지도에서 식별] 후 지도를 누르세요</span>')
+            return self.card.setText('<span style="color:#6b7380">위 검색칸에 주소 · 지번 · 좌표를 넣거나 [지도에서 식별 시작]을 누르고 지도를 누르세요</span>')
         self.layer().selectByIds([f.id()])
         how = val(f, '찾은방식')
         kv = [('지번', short(val(f, '지번'))), ('건물명', val(f, '건물명')) if how != '오류' else ('오류', val(f, '건물명')),

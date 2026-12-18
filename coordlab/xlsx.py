@@ -1,6 +1,11 @@
 """작은 .xlsx 쓰기 (표준 라이브러리만): 시트마다 머리글 고정 · 필터 · 숫자 서식 · 열 너비"""
 import zipfile
-from xml.sax.saxutils import escape
+from html import escape as _esc
+
+
+def escape(s):
+    return _esc(s, quote=False)
+
 
 FMT = {None: 0, '#,##0': 2, '#,##0.0': 3, '0.000000': 4}   # 셀 서식 번호 (styles.xml 의 cellXfs 순서)
 STYLES = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
